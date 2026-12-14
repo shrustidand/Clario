@@ -5,6 +5,8 @@ import json
 import os
 import re
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from typing import Any
 
@@ -559,7 +561,9 @@ NON-NEGOTIABLE GUARDRAILS:
 def get_gemini_api_key() -> str | None:
     try:
         if "GEMINI_API_KEY" in st.secrets:
-            return str(st.secrets["GEMINI_API_KEY"]).strip()
+            val = str(st.secrets["GEMINI_API_KEY"]).strip()
+            if val and val != "MY_GEMINI_API_KEY":
+                return val
     except Exception:
         pass
     val = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -575,14 +579,170 @@ def get_gemini_model() -> str:
     return os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 
 
+def get_groq_api_key() -> str | None:
+    try:
+        for key_name in ("GROQ_API_KEY", "groq_api_key"):
+            if key_name in st.secrets:
+                val = str(st.secrets[key_name]).strip()
+                if val and val != "MY_GROQ_API_KEY":
+                    return val
+    except Exception:
+        pass
+    val = os.environ.get("GROQ_API_KEY", "").strip()
+    return val if val and val != "MY_GROQ_API_KEY" else None
+
+
+def get_groq_model() -> str:
+    try:
+        if "GROQ_MODEL" in st.secrets:
+            val = str(st.secrets["GROQ_MODEL"]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+
+
+def _parse_model_json(raw_text: str) -> dict[str, Any]:
+    cleaned = re.sub(r"^```json\s*", "", raw_text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^```\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    first_brace, last_brace = cleaned.find("{"), cleaned.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        cleaned = cleaned[first_brace : last_brace + 1]
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        cleaned_no_trailing = re.sub(r",\s*([}\]])", r"\1", cleaned)
+        return json.loads(cleaned_no_trailing)
+
+
+PREFERRED_GROQ_MODELS = (
+    "openai/gpt-oss-120b",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "llama-3.3-70b-versatile",
+    "qwen/qwen3-32b",
+    "moonshotai/kimi-k2-instruct",
+    "openai/gpt-oss-20b",
+    "llama-3.1-8b-instant",
+)
+NON_CHAT_GROQ_RE = re.compile(
+    r"whisper|tts|playai|orpheus|guard|safeguard|embed|moderation|audio|vision-preview",
+    re.IGNORECASE,
+)
+
+
+def resolve_groq_models(groq_key: str) -> list[str]:
+    configured = get_groq_model()
+    available: list[str] = []
+    try:
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/models",
+            headers={
+                "Authorization": f"Bearer {groq_key}",
+                "User-Agent": "PerformanceFeedbackSynthesizer/1.0",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for item in data.get("data", []):
+            mid = item.get("id", "")
+            if mid and item.get("active", True) and not NON_CHAT_GROQ_RE.search(mid):
+                available.append(mid)
+    except Exception:
+        pass
+
+    if available:
+        ordered: list[str] = []
+        if configured in available:
+            ordered.append(configured)
+        for pref in PREFERRED_GROQ_MODELS:
+            if pref in available and pref not in ordered:
+                ordered.append(pref)
+        for mid in available:
+            if mid not in ordered:
+                ordered.append(mid)
+        return ordered[:6]
+
+    fallback_list: list[str] = [configured]
+    for pref in PREFERRED_GROQ_MODELS:
+        if pref not in fallback_list:
+            fallback_list.append(pref)
+    return fallback_list
+
+
+def call_groq_analysis(groq_key: str, prompt: str) -> tuple[dict[str, Any], str]:
+    groq_models = resolve_groq_models(groq_key)
+    last_err: Exception | None = None
+
+    for model_name in groq_models:
+        use_json_mode = True
+        for attempt in range(2):
+            try:
+                payload_dict: dict[str, Any] = {
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_INSTRUCTION},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.2,
+                }
+                if use_json_mode:
+                    payload_dict["response_format"] = {"type": "json_object"}
+                body = json.dumps(payload_dict).encode("utf-8")
+                req = urllib.request.Request(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    data=body,
+                    headers={
+                        "Authorization": f"Bearer {groq_key}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "PerformanceFeedbackSynthesizer/1.0",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    resp_data = json.loads(resp.read().decode("utf-8"))
+                raw_text = (
+                    resp_data.get("choices", [{}])[0]
+                    .get("message", {})
+                    .get("content", "")
+                    .strip()
+                )
+                if not raw_text:
+                    raise RuntimeError(f"Empty response from Groq ({model_name})")
+                return _parse_model_json(raw_text), f"Groq ({model_name})"
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="ignore")[:240]
+                last_err = RuntimeError(f"Groq HTTP {exc.code}: {err_body}")
+                low = err_body.lower()
+                if exc.code in (401, 403):
+                    raise last_err
+                if exc.code == 404 or "model_not_found" in low or "decommissioned" in low or "does not exist" in low:
+                    break
+                if exc.code == 400 and use_json_mode and ("response_format" in low or "json" in low):
+                    use_json_mode = False
+                    continue
+                if exc.code not in (429, 500, 502, 503, 504):
+                    break
+                if attempt < 1:
+                    time.sleep(0.9)
+            except Exception as exc:
+                last_err = exc
+                if attempt < 1:
+                    time.sleep(0.9)
+    raise RuntimeError(f"Groq fallback failed: {last_err}")
+
+
 def call_gemini_analysis(privacy_result: dict[str, Any]) -> dict[str, Any]:
-    api_key = get_gemini_api_key()
-    if not api_key:
+    gemini_key = get_gemini_api_key()
+    groq_key = get_groq_api_key()
+    if not gemini_key and not groq_key:
         raise RuntimeError(
-            "GEMINI_API_KEY is not configured. In Streamlit Community Cloud, add GEMINI_API_KEY in App Settings → Secrets."
+            "No AI API key configured. In Streamlit Community Cloud, add GEMINI_API_KEY and/or GROQ_API_KEY in App Settings → Secrets."
         )
 
-    client = genai.Client(api_key=api_key)
     payload = {
         "subject": privacy_result["employee_token"],
         "roleTitle": privacy_result["role_title"],
@@ -688,68 +848,72 @@ Keep every description concise (1-2 crisp sentences max), verbatim quotes under 
 ANONYMIZED INPUT PAYLOAD:
 {json.dumps(payload, indent=2)}"""
 
-    primary_model = get_gemini_model()
-    candidate_plan: list[tuple[str, int]] = [(primary_model, 4 if primary_model == "gemini-3.5-flash-lite" else 2)]
-    for fb, retries in (("gemini-3.5-flash-lite", 4), ("gemini-4-hydrogen", 1)):
-        if all(m != fb for m, _ in candidate_plan):
-            candidate_plan.append((fb, retries))
-
     last_err: Exception | None = None
     parsed: dict[str, Any] | None = None
+    provider_used = ""
 
-    for model_name, max_attempts in candidate_plan:
-        for attempt in range(max_attempts):
-            try:
-                cfg_kwargs: dict[str, Any] = {
-                    "system_instruction": SYSTEM_INSTRUCTION,
-                    "response_mime_type": "application/json",
-                }
-                if model_name == "gemini-4-hydrogen" and hasattr(types, "ThinkingConfig"):
-                    try:
-                        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
-                    except Exception:
-                        pass
+    if gemini_key:
+        client = genai.Client(api_key=gemini_key)
+        primary_model = get_gemini_model()
+        # If Groq fallback is configured, fail over promptly after 2 fast Gemini attempts instead of blocking for 60s+
+        if groq_key:
+            candidate_plan: list[tuple[str, int]] = [(primary_model, 2)]
+            if primary_model != "gemini-3.5-flash-lite":
+                candidate_plan.append(("gemini-3.5-flash-lite", 1))
+        else:
+            candidate_plan = [(primary_model, 4 if primary_model == "gemini-3.5-flash-lite" else 2)]
+            for fb, retries in (("gemini-3.5-flash-lite", 4), ("gemini-4-hydrogen", 1)):
+                if all(m != fb for m, _ in candidate_plan):
+                    candidate_plan.append((fb, retries))
 
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(**cfg_kwargs),
-                )
-                raw_text = (response.text or "").strip()
-                if not raw_text:
-                    raise RuntimeError(f"Empty response from {model_name}")
-
-                cleaned = re.sub(r"^```json\s*", "", raw_text, flags=re.IGNORECASE)
-                cleaned = re.sub(r"^```\s*", "", cleaned)
-                cleaned = re.sub(r"\s*```$", "", cleaned).strip()
-                first_brace, last_brace = cleaned.find("{"), cleaned.rfind("}")
-                if first_brace != -1 and last_brace > first_brace:
-                    cleaned = cleaned[first_brace : last_brace + 1]
+        for model_name, max_attempts in candidate_plan:
+            for attempt in range(max_attempts):
                 try:
-                    parsed = json.loads(cleaned)
-                except json.JSONDecodeError:
-                    cleaned_no_trailing = re.sub(r",\s*([}\]])", r"\1", cleaned)
-                    parsed = json.loads(cleaned_no_trailing)
+                    cfg_kwargs: dict[str, Any] = {
+                        "system_instruction": SYSTEM_INSTRUCTION,
+                        "response_mime_type": "application/json",
+                    }
+                    if model_name == "gemini-4-hydrogen" and hasattr(types, "ThinkingConfig"):
+                        try:
+                            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
+                        except Exception:
+                            pass
+
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    )
+                    raw_text = (response.text or "").strip()
+                    if not raw_text:
+                        raise RuntimeError(f"Empty response from {model_name}")
+                    parsed = _parse_model_json(raw_text)
+                    provider_used = f"Gemini ({model_name})"
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    msg = str(exc).upper()
+                    transient = isinstance(exc, json.JSONDecodeError) or any(
+                        tok in msg
+                        for tok in ("503", "UNAVAILABLE", "HIGH DEMAND", "OVERLOADED", "429", "RESOURCE_EXHAUSTED", "500", "502", "504", "TIMEOUT")
+                    )
+                    if not transient:
+                        break
+                    if attempt < max_attempts - 1:
+                        time.sleep(1.2 * (attempt + 1))
+            if parsed is not None:
                 break
-            except Exception as exc:
-                last_err = exc
-                msg = str(exc).upper()
-                transient = isinstance(exc, json.JSONDecodeError) or any(
-                    tok in msg
-                    for tok in ("503", "UNAVAILABLE", "HIGH DEMAND", "OVERLOADED", "429", "RESOURCE_EXHAUSTED", "500", "502", "504", "TIMEOUT")
-                )
-                if not transient:
-                    raise
-                if attempt < max_attempts - 1:
-                    time.sleep(1.5 * (attempt + 1))
-        if parsed is not None:
-            break
+
+    if parsed is None and groq_key:
+        parsed, groq_label = call_groq_analysis(groq_key, prompt)
+        provider_used = f"{groq_label} — Auto-Fallback" if gemini_key else groq_label
 
     if parsed is None:
         raise RuntimeError(
-            f"Gemini is temporarily overloaded (503) after retrying primary and fallback models. Please wait 15 seconds and retry. Details: {last_err}"
+            f"Gemini is temporarily unavailable and no Groq fallback succeeded. Please wait 15 seconds and retry. Details: {last_err}"
         )
 
+    parsed["_providerUsed"] = provider_used
     parsed["generatedAt"] = datetime.now(timezone.utc).isoformat()
     parsed.setdefault("executiveSummary", "")
     parsed.setdefault("consensusStrengths", [])
@@ -1001,9 +1165,10 @@ with tab1:
                 }
                 st.session_state.sign_off["approved"] = False
                 st.session_state.sign_off["signed_at"] = None
+                provider_label = result.get("_providerUsed", "AI Engine")
                 add_audit_log(
                     "Synthesis",
-                    "Gemini Engine",
+                    provider_label,
                     "Draft Synthesis Generated",
                     f"Objectivity {result['metrics']['objectivityScore']}% · Alignment {result['metrics']['raterAlignmentIndex']}% · {len(result.get('biasAudit', []))} bias flags · {len(result.get('poshAlerts', []))} POSH alerts.",
                 )

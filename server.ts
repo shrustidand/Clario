@@ -109,65 +109,269 @@ function parseModelJson(rawText: string): Record<string, unknown> {
   }
 }
 
-async function generateWithFallback(
-  ai: GoogleGenAI,
+const PREFERRED_GROQ_MODELS = [
+  'openai/gpt-oss-120b',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'llama-3.3-70b-versatile',
+  'qwen/qwen3-32b',
+  'moonshotai/kimi-k2-instruct',
+  'openai/gpt-oss-20b',
+  'llama-3.1-8b-instant',
+];
+
+const NON_CHAT_GROQ_PATTERN =
+  /whisper|tts|playai|orpheus|guard|safeguard|embed|moderation|audio|vision-preview/i;
+
+let cachedGroqModels: { models: string[]; fetchedAt: number } | null = null;
+
+async function resolveGroqModels(groqApiKey: string): Promise<string[]> {
+  const configuredModel = process.env.GROQ_MODEL?.trim();
+  const now = Date.now();
+  let available: string[] = [];
+
+  if (cachedGroqModels && now - cachedGroqModels.fetchedAt < 10 * 60 * 1000) {
+    available = cachedGroqModels.models;
+  } else {
+    try {
+      const res = await withTimeout(
+        fetch('https://api.groq.com/openai/v1/models', {
+          headers: {
+            Authorization: `Bearer ${groqApiKey}`,
+            'User-Agent': 'PerformanceFeedbackSynthesizer/1.0',
+          },
+        }),
+        8000,
+        'groq:list-models'
+      );
+      if (res.ok) {
+        const data = (await res.json()) as {
+          data?: Array<{ id?: string; active?: boolean }>;
+        };
+        if (Array.isArray(data.data)) {
+          available = data.data
+            .filter(
+              (m) =>
+                typeof m.id === 'string' &&
+                m.id.length > 0 &&
+                m.active !== false &&
+                !NON_CHAT_GROQ_PATTERN.test(m.id)
+            )
+            .map((m) => m.id as string);
+          if (available.length > 0) {
+            cachedGroqModels = { models: available, fetchedAt: now };
+          }
+        }
+      }
+    } catch {
+      // Fall back to curated candidate list if model listing fails
+    }
+  }
+
+  if (available.length > 0) {
+    const ordered: string[] = [];
+    if (configuredModel && available.includes(configuredModel)) {
+      ordered.push(configuredModel);
+    }
+    for (const pref of PREFERRED_GROQ_MODELS) {
+      if (available.includes(pref) && !ordered.includes(pref)) {
+        ordered.push(pref);
+      }
+    }
+    for (const id of available) {
+      if (!ordered.includes(id)) {
+        ordered.push(id);
+      }
+    }
+    return ordered.slice(0, 6);
+  }
+
+  return [
+    ...(configuredModel ? [configuredModel] : []),
+    ...PREFERRED_GROQ_MODELS,
+  ].filter((m, idx, arr) => arr.indexOf(m) === idx);
+}
+
+async function callGroqFallback(
+  groqApiKey: string,
   userPrompt: string
 ): Promise<{ parsed: Record<string, unknown>; modelUsed: string }> {
-  const candidates: Array<{
-    model: string;
-    attempts: number;
-    useLowThinking: boolean;
-    timeoutMs: number;
-  }> = [
-    { model: 'gemini-3.5-flash-lite', attempts: 4, useLowThinking: false, timeoutMs: 25000 },
-    { model: 'gemini-4-hydrogen', attempts: 1, useLowThinking: true, timeoutMs: 45000 },
-  ];
+  const groqModels = await resolveGroqModels(groqApiKey);
+  let lastError: unknown;
+
+  for (const model of groqModels) {
+    let useJsonMode = true;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const requestBody: Record<string, unknown> = {
+          model,
+          messages: [
+            { role: 'system', content: SYSTEM_INSTRUCTION },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.2,
+        };
+        if (useJsonMode) {
+          requestBody.response_format = { type: 'json_object' };
+        }
+
+        const res = await withTimeout(
+          fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${groqApiKey}`,
+              'Content-Type': 'application/json',
+              'User-Agent': 'PerformanceFeedbackSynthesizer/1.0',
+            },
+            body: JSON.stringify(requestBody),
+          }),
+          25000,
+          `groq:${model}`
+        );
+
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          const err = new Error(
+            `Groq API error (${res.status}): ${errText.slice(0, 240)}`
+          ) as Error & { status?: number; body?: string };
+          err.status = res.status;
+          err.body = errText;
+          throw err;
+        }
+
+        const data = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const rawText = data?.choices?.[0]?.message?.content?.trim();
+        if (!rawText) {
+          throw new Error(`Empty response from groq:${model}`);
+        }
+        const parsed = parseModelJson(rawText);
+        return { parsed, modelUsed: `groq:${model}` };
+      } catch (err: unknown) {
+        lastError = err;
+        const errObj = err as { status?: number; body?: string; message?: string };
+        const status = errObj?.status;
+        const msg = `${errObj?.body ?? ''} ${errObj?.message ?? ''}`.toLowerCase();
+
+        // If auth error, stop immediately
+        if (status === 401 || status === 403) {
+          throw err;
+        }
+        // If model doesn't exist / decommissioned / inaccessible, move to next candidate model
+        if (
+          status === 404 ||
+          msg.includes('model_not_found') ||
+          msg.includes('decommissioned') ||
+          msg.includes('does not exist')
+        ) {
+          cachedGroqModels = null;
+          break;
+        }
+        // If response_format json_object isn't supported by this model, retry once without it
+        if (status === 400 && useJsonMode && (msg.includes('response_format') || msg.includes('json'))) {
+          useJsonMode = false;
+          continue;
+        }
+        const isJsonErr = err instanceof SyntaxError;
+        const transient = isJsonErr || isTransientGeminiError(err);
+        if (!transient) {
+          break;
+        }
+        if (attempt < 1) {
+          await new Promise((resolve) => setTimeout(resolve, 900));
+        }
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+async function generateWithFallback(
+  geminiApiKey: string | undefined,
+  groqApiKey: string | undefined,
+  userPrompt: string
+): Promise<{ parsed: Record<string, unknown>; modelUsed: string }> {
+  const hasGemini = Boolean(geminiApiKey && geminiApiKey !== 'MY_GEMINI_API_KEY');
+  const hasGroq = Boolean(groqApiKey && groqApiKey !== 'MY_GROQ_API_KEY');
 
   let primaryError: unknown;
   let lastError: unknown;
 
-  for (let cIdx = 0; cIdx < candidates.length; cIdx += 1) {
-    const candidate = candidates[cIdx];
-    for (let attempt = 0; attempt < candidate.attempts; attempt += 1) {
-      try {
-        const config: Record<string, unknown> = {
-          systemInstruction: SYSTEM_INSTRUCTION,
-          responseMimeType: 'application/json',
-        };
-        if (candidate.useLowThinking) {
-          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-        }
+  if (hasGemini) {
+    const ai = new GoogleGenAI({
+      apiKey: geminiApiKey!,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
 
-        const response = await withTimeout(
-          ai.models.generateContent({
-            model: candidate.model,
-            contents: userPrompt,
-            config,
-          }),
-          candidate.timeoutMs,
-          candidate.model
-        );
+    // When Groq fallback is configured, fail over promptly after 2 fast Gemini attempts instead of blocking for 60s+
+    const candidates: Array<{
+      model: string;
+      attempts: number;
+      useLowThinking: boolean;
+      timeoutMs: number;
+    }> = hasGroq
+      ? [{ model: 'gemini-3.5-flash-lite', attempts: 2, useLowThinking: false, timeoutMs: 18000 }]
+      : [
+          { model: 'gemini-3.5-flash-lite', attempts: 4, useLowThinking: false, timeoutMs: 25000 },
+          { model: 'gemini-4-hydrogen', attempts: 1, useLowThinking: true, timeoutMs: 45000 },
+        ];
 
-        const rawText = response.text?.trim();
-        if (!rawText) {
-          throw new Error(`Empty response from ${candidate.model}`);
-        }
-        const parsed = parseModelJson(rawText);
-        return { parsed, modelUsed: candidate.model };
-      } catch (err: unknown) {
-        lastError = err;
-        if (cIdx === 0) primaryError = err;
-        const isJsonErr = err instanceof SyntaxError;
-        const transient = isJsonErr || isTransientGeminiError(err);
-        if (!transient) {
-          throw err;
-        }
-        if (attempt < candidate.attempts - 1) {
-          const delayMs = 1400 * (attempt + 1) + Math.floor(Math.random() * 600);
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
+    for (let cIdx = 0; cIdx < candidates.length; cIdx += 1) {
+      const candidate = candidates[cIdx];
+      for (let attempt = 0; attempt < candidate.attempts; attempt += 1) {
+        try {
+          const config: Record<string, unknown> = {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            responseMimeType: 'application/json',
+          };
+          if (candidate.useLowThinking) {
+            config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+          }
+
+          const response = await withTimeout(
+            ai.models.generateContent({
+              model: candidate.model,
+              contents: userPrompt,
+              config,
+            }),
+            candidate.timeoutMs,
+            candidate.model
+          );
+
+          const rawText = response.text?.trim();
+          if (!rawText) {
+            throw new Error(`Empty response from ${candidate.model}`);
+          }
+          const parsed = parseModelJson(rawText);
+          return { parsed, modelUsed: candidate.model };
+        } catch (err: unknown) {
+          lastError = err;
+          if (cIdx === 0) primaryError = err;
+          const isJsonErr = err instanceof SyntaxError;
+          const transient = isJsonErr || isTransientGeminiError(err);
+          if (!transient) {
+            break;
+          }
+          if (attempt < candidate.attempts - 1) {
+            const delayMs = 1200 * (attempt + 1) + Math.floor(Math.random() * 500);
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+          }
         }
       }
     }
+  }
+
+  if (hasGroq) {
+    if (hasGemini) {
+      console.warn('[/api/analyze] Gemini unavailable; switching automatically to Groq fallback.');
+    }
+    return await callGroqFallback(groqApiKey!, userPrompt);
   }
 
   throw primaryError ?? lastError;
@@ -233,11 +437,15 @@ async function startServer() {
 
   app.post('/api/analyze', async (req, res) => {
     try {
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
+      const groqApiKey = process.env.GROQ_API_KEY?.trim();
+      const hasGemini = Boolean(geminiApiKey && geminiApiKey !== 'MY_GEMINI_API_KEY');
+      const hasGroq = Boolean(groqApiKey && groqApiKey !== 'MY_GROQ_API_KEY');
+
+      if (!hasGemini && !hasGroq) {
         res.status(500).json({
           error:
-            'GEMINI_API_KEY is not configured on the server. Please add a valid key in Settings > Secrets and retry.',
+            'No AI API key is configured on the server. Please add GEMINI_API_KEY or GROQ_API_KEY in Settings > Secrets and retry.',
         });
         return;
       }
@@ -275,15 +483,6 @@ async function startServer() {
         kAnonymitySummary: body.kAnonymitySummary || null,
         feedbackEntries: scrubbedEntries,
       };
-
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
 
       const userPrompt = `Analyze the following anonymized 360-degree feedback payload and return ONLY a valid JSON object matching this EXACT structure:
 {
@@ -379,7 +578,11 @@ If a POSH disclosure DOES exist, capture it ONLY in "poshAlerts" and exclude it 
 ANONYMIZED INPUT PAYLOAD (JSON):
 ${JSON.stringify(payloadForPrompt, null, 2)}`;
 
-      const { parsed, modelUsed } = await generateWithFallback(ai, userPrompt);
+      const { parsed, modelUsed } = await generateWithFallback(
+        geminiApiKey,
+        groqApiKey,
+        userPrompt
+      );
 
       const consensusStrengths = Array.isArray(parsed.consensusStrengths)
         ? parsed.consensusStrengths.map((s: Record<string, unknown>, i: number) => ({
@@ -509,30 +712,32 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`;
       const msg = String(errorObj?.message || err);
       console.error('[/api/analyze] Error:', msg);
 
-      if (status === 403 || status === 400) {
+      const isGroqErr = msg.toLowerCase().includes('groq');
+      if (status === 401 || status === 403 || status === 400) {
         res.status(status).json({
-          error:
-            'Unable to authenticate with Gemini API. Please verify your API key in Settings > Secrets.',
+          error: isGroqErr
+            ? 'Unable to authenticate with Groq API. Please verify your GROQ_API_KEY in Settings > Secrets.'
+            : 'Unable to authenticate with Gemini API. Please verify your API key in Settings > Secrets.',
         });
         return;
       }
       if (status === 429) {
         res.status(429).json({
           error:
-            'Gemini API rate limit reached. Please wait a few seconds and try again, or verify your quota in Settings > Secrets.',
+            'AI API rate limit reached across configured providers. Please wait a few seconds and try again.',
         });
         return;
       }
       if (status === 503 || msg.toUpperCase().includes('503') || msg.toUpperCase().includes('UNAVAILABLE')) {
         res.status(503).json({
           error:
-            'Gemini is temporarily experiencing a brief high-demand spike (503). Automatic retry and fallback were attempted—please wait 10–15 seconds and click Run AI Synthesis again.',
+            'AI synthesis service is temporarily experiencing high demand (503). Automatic retry and fallback were attempted—please wait 10–15 seconds and retry.',
         });
         return;
       }
 
       res.status(500).json({
-        error: msg || 'Failed to synthesize feedback via Gemini API.',
+        error: msg || 'Failed to synthesize feedback via AI API.',
       });
     }
   });

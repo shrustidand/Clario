@@ -220,9 +220,10 @@ export default function App() {
       setBiasDecisions(initialDecisions);
       setActiveStep('synthesis');
 
+      const usedGroq = typeof data.modelUsed === 'string' && data.modelUsed.startsWith('groq:');
       appendLog(
         'Synthesis',
-        'Gemini Analysis Engine',
+        usedGroq ? 'Groq Fallback Engine' : 'Gemini Analysis Engine',
         'Draft Synthesis Generated',
         `Objectivity ${result.metrics.objectivityScore}% · Alignment ${result.metrics.raterAlignmentIndex}% · ${result.biasAudit.length} bias flags · ${result.poshAlerts.length} POSH quarantine alerts.`
       );
@@ -238,7 +239,7 @@ export default function App() {
     } catch (err: unknown) {
       const isAbort = err instanceof DOMException && err.name === 'AbortError';
       const message = isAbort
-        ? 'Analysis timed out after 60 seconds due to high Gemini demand. Please click Run AI Synthesis again.'
+        ? 'Analysis timed out after 90 seconds due to high demand. Please click Run AI Synthesis again.'
         : err instanceof Error
           ? err.message
           : 'Unexpected error while analyzing feedback.';
