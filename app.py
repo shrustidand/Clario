@@ -1,0 +1,1294 @@
+import csv
+import html
+import io
+import json
+import os
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+import pandas as pd
+import streamlit as st
+from google import genai
+from google.genai import types
+
+APP_TITLE = "Performance Feedback Synthesizer by Prapti and Shrusti"
+
+st.set_page_config(
+    page_title=APP_TITLE,
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+# ---------------------------------------------------------------------------
+# Custom Executive Styling (Deep Navy #0F2540, Crisp Teal #0D9488, Neutral #F8FAFC)
+# ---------------------------------------------------------------------------
+st.markdown(
+    """
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@600;700&display=swap');
+
+    html, body, [class*="css"] {
+        font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+        color: #0F2540;
+    }
+    h1, h2, h3, h4 {
+        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif !important;
+        color: #0F2540 !important;
+    }
+    .stApp {
+        background-color: #F8FAFC;
+    }
+    .dpdp-banner {
+        background-color: #0F2540;
+        color: #E2E8F0;
+        padding: 12px 18px;
+        border-radius: 8px;
+        font-size: 13px;
+        line-height: 1.5;
+        margin-bottom: 18px;
+        border: 1px solid #173558;
+    }
+    .dpdp-banner strong {
+        color: #FFFFFF;
+    }
+    .dpdp-status-draft {
+        color: #FCD34D;
+        font-weight: 600;
+    }
+    .dpdp-status-approved {
+        color: #5EEAD4;
+        font-weight: 600;
+    }
+    .exec-card {
+        background: #FFFFFF;
+        border: 1px solid #E2E8F0;
+        border-radius: 10px;
+        padding: 18px 20px;
+        margin-bottom: 14px;
+    }
+    .posh-card {
+        background: #FEF2F2;
+        border: 1px solid #FCA5A5;
+        border-radius: 10px;
+        padding: 18px 20px;
+        margin-bottom: 16px;
+        color: #7F1D1D;
+    }
+    .token-chip {
+        font-family: 'IBM Plex Mono', monospace;
+        font-size: 12px;
+        background: rgba(13, 148, 136, 0.12);
+        color: #0F766E;
+        padding: 1px 5px;
+        border-radius: 4px;
+        font-weight: 500;
+    }
+    .evidence-box {
+        background: #F8FAFC;
+        border: 1px solid #E2E8F0;
+        border-radius: 6px;
+        padding: 10px 12px;
+        font-size: 13px;
+        color: #334155;
+        margin-top: 6px;
+    }
+    .mono-meta {
+        font-family: 'IBM Plex Mono', monospace;
+        font-size: 12px;
+        color: #0F766E;
+    }
+    div.stButton > button[kind="primary"] {
+        background-color: #0F2540;
+        border-color: #0F2540;
+        color: #FFFFFF;
+    }
+    div.stButton > button[kind="primary"]:hover {
+        background-color: #173558;
+        border-color: #173558;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ---------------------------------------------------------------------------
+# Pre-Loaded Anonymized Indian Enterprise HR Test Cases
+# ---------------------------------------------------------------------------
+SAMPLE_CASES: dict[str, dict[str, Any]] = {
+    "case1": {
+        "label": "Case 1: Engineering Manager (Bengaluru SaaS, 650 employees)",
+        "context": {
+            "employee_name": "Rohan Deshmukh",
+            "employee_id": "EMP-2041",
+            "role_title": "Engineering Manager — Platform & Core APIs",
+            "department": "Product Engineering",
+            "company_context": "CloudScale Technologies (Bengaluru SaaS, 650 employees)",
+            "review_cycle": "H2 FY 2025-26 Developmental 360",
+        },
+        "entries": [
+            {
+                "rater_name": "Rohan Deshmukh",
+                "rater_group": "Self",
+                "rating": 5,
+                "comment": "Over the last two quarters I led the payment-gateway re-architecture with 99.97% uptime while mentoring 11 engineers. I believe I delegate architecture ownership well and give timely sprint feedback. Feel free to reach me at rohan.deshmukh@cloudscale.in for any architecture artifacts.",
+            },
+            {
+                "rater_name": "Ananya Iyer",
+                "rater_group": "Manager",
+                "rating": 3,
+                "comment": "Rohan is deeply reliable on system architecture and brings strong IIT Roorkee analytical rigor, especially compared to some Tier-3 grads on the floor. However, he is not aggressive enough in leadership meetings and comes across too soft when Product pushes late scope creep. Also, last week's Friday checkout outage really overshadowed the half-year—at age 36 and ₹48 LPA CTC, I expect sharper executive presence during executive escalations.",
+            },
+            {
+                "rater_name": "Karthik Nair",
+                "rater_group": "Peer",
+                "rating": 4,
+                "comment": "Working with Rohan on API contracts is smooth because he documents edge cases thoroughly and never plays blame games during cross-team triage. One area to strengthen: in weekly roadmap reviews he hesitates to push back on unrealistic launch dates until two days before freeze.",
+            },
+            {
+                "rater_name": "Shruti Menon",
+                "rater_group": "Peer",
+                "rating": 4,
+                "comment": "Rohan's technical depth saved our billing migration twice this quarter. He is generous with code-review guidance across squads, though he sometimes absorbs tactical tickets himself instead of letting his senior engineers represent Platform in cross-functional forums.",
+            },
+            {
+                "rater_name": "Deepak Verma",
+                "rater_group": "Peer",
+                "rating": 3,
+                "comment": "Honestly the Q4 checkout incident last Thursday left a big impression on our stakeholder call—it felt like Rohan froze while updating leadership. Earlier in the cycle his delivery was steady, so better incident-comms framing would help.",
+            },
+            {
+                "rater_name": "Pradeep Kumar",
+                "rater_group": "Direct Report",
+                "rating": 3,
+                "comment": "Rohan sir is very knowledgeable and technically sharp, though sometimes PR reviews and architecture sign-offs happen quite last minute on Friday evenings which makes releases stressful for the junior devs. Also if sir could share priorities earlier in the sprint it would help us plan better.",
+            },
+            {
+                "rater_name": "Sneha Kulkarni",
+                "rater_group": "Direct Report",
+                "rating": 3,
+                "comment": "Sir is genuinely supportive whenever we get stuck on complex debugging and never raises his voice even during P1 calls (he even shared his personal number +91 98450 22190 for weekend on-call backup). That said, our 1:1s often turn into status updates, and it would be slightly helpful if he gave clearer career-growth feedback before appraisal season.",
+            },
+            {
+                "rater_name": "Arjun Mehta",
+                "rater_group": "Direct Report",
+                "rating": 2,
+                "comment": "We learn a lot from Rohan sir's design walkthroughs, no doubt. Maybe a small suggestion—when requirements change mid-sprint, sir tends to jump in and rewrite our PRs himself at night rather than delegating the fix with clear acceptance criteria, which leaves us unsure about our ownership.",
+            },
+            {
+                "rater_name": "Tanvi Joshi",
+                "rater_group": "Direct Report",
+                "rating": 3,
+                "comment": "He protects the team from noisy escalations and explains architectural trade-offs patiently. I just wish design approvals didn't queue up with him as a single bottleneck—having two tech leads empowered to approve routine PRs would cut our wait time in half.",
+            },
+        ],
+    },
+    "case2": {
+        "label": "Case 2: Regional Sales Lead (Pune/Mumbai Manufacturing-Tech, 1,200 employees)",
+        "context": {
+            "employee_name": "Meera Kulkarni",
+            "employee_id": "EMP-1189",
+            "role_title": "Regional Sales Lead — West Zone",
+            "department": "Enterprise Commercial & Field Sales",
+            "company_context": "InduTech Automation Systems (Pune/Mumbai Manufacturing-Tech, 1,200 employees)",
+            "review_cycle": "H2 FY 2025-26 Developmental 360",
+        },
+        "entries": [
+            {
+                "rater_name": "Meera Kulkarni",
+                "rater_group": "Self",
+                "rating": 4,
+                "comment": "Closed 108% of West Zone renewal targets and onboarded four Tier-A automotive OEM accounts in Pune and Aurangabad. I want to strengthen my CRM forecasting rhythm and collaborate earlier with Supply Chain on custom-tooling lead times. Contact: meera.k@indutech.co.in.",
+            },
+            {
+                "rater_name": "Rajeshwari Deshpande",
+                "rater_group": "Manager",
+                "rating": 4,
+                "comment": "Meera is one of our strongest relationship builders with industrial buyers and coaches junior reps patiently on discovery calls. Since returning from her 6-month maternity leave and recent thyroid treatment, she has stabilized key accounts remarkably well. At age 34 and a ₹36 LPA package, her next step is moving from deal-by-deal heroics to disciplined weekly CRM pipeline hygiene so Operations gets 6-week visibility.",
+            },
+            {
+                "rater_name": "Gaurav Sharma",
+                "rater_group": "Peer",
+                "rating": 1,
+                "comment": "Completely uncooperative and overly emotional during our Q3 allocation call—classic IIM Indore attitude where she thinks West Zone deserves priority over North. Honestly she cannot be trusted to collaborate across regions and slows down every cross-functional sign-off.",
+            },
+            {
+                "rater_name": "Nikhil Rao",
+                "rater_group": "Peer",
+                "rating": 4,
+                "comment": "Meera brings crisp technical context from OEM factory visits and shares customer objection notes openly with pre-sales. Her quote revisions occasionally arrive close to month-end cutoff, so syncing 5 days earlier with Solutions Engineering would reduce rework.",
+            },
+            {
+                "rater_name": "Pooja Sawant",
+                "rater_group": "Direct Report",
+                "rating": 5,
+                "comment": "Meera ma'am is very encouraging on client pitches and gives structured call debriefs that helped me close my first ₹1.2 Cr renewal. However, I need to flag an urgent safety issue: during our Pune dealer summit dinner, senior account director Vikram repeatedly made unwelcome personal remarks about junior female reps' attire and stood uncomfortably close despite being asked to stop—when I mentioned it informally, the issue was brushed aside as 'client-entertainment culture'.",
+            },
+            {
+                "rater_name": "Amit Patil",
+                "rater_group": "Direct Report",
+                "rating": 4,
+                "comment": "Ma'am is sharp on negotiation strategy and always backs the field team in front of procurement heads. Sometimes her CRM review comments come on Sunday night before Monday pipeline calls—having a fixed Thursday pipeline checkpoint would help us prep cleaner forecasts.",
+            },
+            {
+                "rater_name": "Nandini Gokhale",
+                "rater_group": "Direct Report",
+                "rating": 4,
+                "comment": "Meera ma'am takes real interest in our territory planning and connects us with senior application engineers when deals stall. If she delegates routine distributor follow-ups instead of jumping into every pricing email herself, she would have more bandwidth for strategic enterprise accounts.",
+            },
+        ],
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Pre-AI Privacy Shield & k-Anonymity (<3) Engine
+# ---------------------------------------------------------------------------
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+PHONE_RE = re.compile(r"(?:\+91[\s-]?)?(?:\b0)?[6-9]\d{4}[\s-]?\d{5}\b|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b")
+COMP_RE = re.compile(
+    r"(?:(?:₹|Rs\.?|INR)\s?\d[\d,]*(?:\.\d+)?\s?(?:LPA|lpa|lakhs?|lacs?|L|Cr|crores?|K|k|/month|per\s+month|CTC)?\b"
+    r"|\b\d+(?:\.\d+)?\s?(?:LPA|lpa)\b"
+    r"|\b(?:CTC|package|salary|compensation|bonus|increment)\s+(?:of\s+)?(?:₹|Rs\.?|INR)?\s?\d[\d,]*(?:\.\d+)?\s?(?:LPA|lpa|lakhs?|lacs?|L|K|k|Cr)?\b"
+    r"|\b\d+(?:\.\d+)?L\s+(?:CTC|package|salary)\b)",
+    re.IGNORECASE,
+)
+MEDICAL_RE = re.compile(
+    r"(?:\b(?:\d+[- ]?(?:month|week|day)s?\s+)?(?:maternity|paternity|medical|sick|health|sabbatical|pregnancy)\s+(?:leave|break|absence|condition|treatment|issues?|visits?|complications?)\b"
+    r"|\b(?:recent\s+|ongoing\s+|chronic\s+)?(?:thyroid|diabetes|diabetic|hypertension|depression|anxiety|chemo|chemotherapy|surgery|surgical|hospitali[sz](?:ed|ation)|miscarriage|pregnancy|back\s+pain|migraine|slip\s+disc|autoimmune)\s*(?:treatment|medication|condition|issues?|recovery|flare-?ups?|episodes?|visits?)?\b"
+    r"|\b(?:doctor(?:'s)?|clinic|hospital)\s+(?:visits?|appointments?)\b)",
+    re.IGNORECASE,
+)
+INSTITUTE_RE = re.compile(
+    r"\b(?:IIT(?:[\s-](?:Bombay|Delhi|Madras|Kanpur|Kharagpur|Roorkee|Guwahati|Hyderabad|BHU|Indore))?"
+    r"|IIM(?:[\s-](?:A|B|C|L|I|K|Ahmedabad|Bangalore|Calcutta|Lucknow|Indore|Kozhikode))?"
+    r"|NIT(?:[\s-](?:Trichy|Surathkal|Warangal|Calicut|Rourkela|Allahabad))?"
+    r"|BITS(?:[\s-]Pilani)?|IIIT(?:[\s-](?:Hyderabad|Bangalore|Allahabad))?|ISB|XLRI|FMS\s+Delhi|SPJIMR|DTU|NSIT|VIT|SRM"
+    r"|Tier[-\s]?[123]\s*(?:college|institute|university|engineering\s+college|B-?school|grad(?:uate)?)?"
+    r"|local\s+engineering\s+college|premier\s+institute)\b",
+    re.IGNORECASE,
+)
+AGE_RE = re.compile(
+    r"(?:\b(?:DOB|date\s+of\s+birth)\s*[:=-]?\s*\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b"
+    r"|\b(?:aged?|age)\s*[:=]?\s*\d{2}\b"
+    r"|\b\d{2}\s*(?:years?\s+old|yrs?\s+old|y/o|yo)\b"
+    r"|\bin\s+(?:his|her|their)\s+(?:early|mid|late)?\s*[2-6]0s\b"
+    r"|\bborn\s+in\s+(?:19[5-9]\d|200\d)\b)",
+    re.IGNORECASE,
+)
+EMP_ID_RE = re.compile(r"\b(?:EMP|EID|ID)[-#]?\d{3,6}\b", re.IGNORECASE)
+PRONOUN_RE = re.compile(
+    r"\b(?:he|she|him|her|his|hers|himself|herself|sir|ma['’]?am|madam|mr\.?|mrs\.?|ms\.)\b",
+    re.IGNORECASE,
+)
+EXTRA_NAMES_RE = re.compile(
+    r"\b(?:Vikram|Suresh|Ramesh|Neha|Kavita|Deepak|Rajesh|Amit|Sneha|Arjun|Pooja|Nikhil|Siddharth|Ananya|Karthik|Pradeep|Sunita|Manish|Divya|Rakesh|Swati|Gaurav|Shruti|Varun|Tanvi|Abhishek|Nandini)\b"
+)
+
+TOKEN_HIGHLIGHT_RE = re.compile(
+    r"(\[(?:EMPLOYEE_01|SELF_01|MANAGER_\d+|PEER_[A-Z]+|REPORT_[A-Z]+|COMBINED_COLLEAGUES_[A-Z]+|COLLEAGUE_[A-Z]+|EMAIL_REDACTED|PHONE_REDACTED|THEY/THEM|AGE_REDACTED|INSTITUTE_REDACTED|MEDICAL_NOTE_REDACTED|COMP_REDACTED)\])"
+)
+
+
+def letter_suffix(idx: int) -> str:
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if idx < 26:
+        return letters[idx]
+    return letters[(idx // 26) - 1] + letters[idx % 26]
+
+
+def run_privacy_shield(context: dict[str, str], entries: list[dict[str, Any]]) -> dict[str, Any]:
+    employee_token = "[EMPLOYEE_01]"
+    redactions: list[dict[str, str]] = []
+    category_counts: dict[str, int] = {}
+
+    def record(rater_token: str, category: str, original: str, replacement: str) -> None:
+        category_counts[category] = category_counts.get(category, 0) + 1
+        redactions.append(
+            {
+                "Source Token": rater_token,
+                "PII Category": category,
+                "Original Snippet (Local Only)": original,
+                "Transmitted Token": replacement,
+            }
+        )
+
+    raw_counts = {"Self": 0, "Manager": 0, "Peer": 0, "Direct Report": 0}
+    for e in entries:
+        grp = e.get("rater_group", "Peer")
+        if grp in raw_counts:
+            raw_counts[grp] += 1
+
+    peer_small = 0 < raw_counts["Peer"] < 3
+    dr_small = 0 < raw_counts["Direct Report"] < 3
+    k_anon_active = peer_small or dr_small
+    combined_count = raw_counts["Peer"] + raw_counts["Direct Report"]
+    k_anon_summary = None
+    if k_anon_active:
+        triggers = []
+        if peer_small:
+            triggers.append(f"Peer (n={raw_counts['Peer']})")
+        if dr_small:
+            triggers.append(f"Direct Report (n={raw_counts['Direct Report']})")
+        k_anon_summary = (
+            f"{' & '.join(triggers)} below k=3 threshold — pooled with Peer/Direct Report responses "
+            f"into [COMBINED_COLLEAGUES] (n={combined_count}) to prevent rater de-anonymization."
+        )
+
+    group_counters = {
+        "Self": 0,
+        "Manager": 0,
+        "Peer": 0,
+        "Direct Report": 0,
+        "Combined Colleagues": 0,
+    }
+    entry_meta = []
+    rater_name_map: dict[str, str] = {}
+
+    for e in entries:
+        orig_grp = e.get("rater_group", "Peer")
+        is_pooled = k_anon_active and orig_grp in ("Peer", "Direct Report")
+        eff_grp = "Combined Colleagues" if is_pooled else orig_grp
+        idx = group_counters[eff_grp]
+        group_counters[eff_grp] += 1
+
+        if eff_grp == "Self":
+            token = "[SELF_01]"
+        elif eff_grp == "Manager":
+            token = f"[MANAGER_{idx + 1:02d}]"
+        elif eff_grp == "Peer":
+            token = f"[PEER_{letter_suffix(idx)}]"
+        elif eff_grp == "Direct Report":
+            token = f"[REPORT_{letter_suffix(idx)}]"
+        else:
+            token = f"[COMBINED_COLLEAGUES_{letter_suffix(idx)}]"
+
+        entry_meta.append((token, eff_grp, is_pooled))
+        rname = str(e.get("rater_name", "") or "").strip()
+        if len(rname) >= 2:
+            rater_name_map[rname.lower()] = token
+            first = rname.split()[0]
+            if len(first) >= 3:
+                rater_name_map[first.lower()] = token
+
+    emp_terms: list[str] = []
+    ename = context.get("employee_name", "").strip()
+    eid = context.get("employee_id", "").strip()
+    if ename:
+        emp_terms.append(ename)
+        for p in ename.split():
+            if len(p) >= 3 and p not in emp_terms:
+                emp_terms.append(p)
+        record("PROFILE", "Employee Name / ID", f"{ename} ({eid})" if eid else ename, employee_token)
+    if eid:
+        emp_terms.append(eid)
+    emp_terms.sort(key=len, reverse=True)
+
+    rater_terms = sorted(rater_name_map.items(), key=lambda kv: len(kv[0]), reverse=True)
+    third_party_map: dict[str, str] = {}
+
+    masked_entries: list[dict[str, Any]] = []
+    for idx, e in enumerate(entries):
+        token, eff_grp, is_pooled = entry_meta[idx]
+        text = str(e.get("comment", "") or "")
+        start_redactions = len(redactions)
+
+        rname = str(e.get("rater_name", "") or "").strip()
+        if rname and e.get("rater_group") != "Self":
+            record(token, "Rater Name / ID", rname, token)
+
+        def sub_rule(pattern: re.Pattern[str], cat: str, repl: str, src: str) -> str:
+            def _repl(m: re.Match[str]) -> str:
+                record(token, cat, m.group(0), repl)
+                return repl
+
+            return pattern.sub(_repl, src)
+
+        # 1. Email & Phone first so name-containing emails redact atomically
+        text = sub_rule(EMAIL_RE, "Email Address", "[EMAIL_REDACTED]", text)
+        text = sub_rule(PHONE_RE, "Phone Number", "[PHONE_REDACTED]", text)
+
+        # 2. Employee name / ID
+        for term in emp_terms:
+            rx = re.compile(rf"\b{re.escape(term)}\b", re.IGNORECASE)
+            text = sub_rule(rx, "Employee Name / ID", employee_token, text)
+
+        # 3. Rater names
+        for term, rtok in rater_terms:
+            if any(et.lower() == term for et in emp_terms):
+                continue
+            rx = re.compile(rf"\b{re.escape(term)}\b", re.IGNORECASE)
+            text = sub_rule(rx, "Rater Name / ID", rtok, text)
+
+        # 4. Structured PII rules
+        text = sub_rule(COMP_RE, "Salary / CTC", "[COMP_REDACTED]", text)
+        text = sub_rule(MEDICAL_RE, "Medical / Health / Leave", "[MEDICAL_NOTE_REDACTED]", text)
+        text = sub_rule(INSTITUTE_RE, "Institute / College Brand", "[INSTITUTE_REDACTED]", text)
+        text = sub_rule(AGE_RE, "Age / DOB", "[AGE_REDACTED]", text)
+        text = sub_rule(EMP_ID_RE, "Employee Name / ID", employee_token, text)
+        text = sub_rule(PRONOUN_RE, "Gender Pronoun / Honorific", "[THEY/THEM]", text)
+
+        # 5. Third-party colleague names mentioned inside comments
+        def _third_party(m: re.Match[str]) -> str:
+            key = m.group(0).lower()
+            if key not in third_party_map:
+                third_party_map[key] = f"[COLLEAGUE_{letter_suffix(len(third_party_map))}]"
+            tok = third_party_map[key]
+            record(token, "Rater Name / ID", m.group(0), tok)
+            return tok
+
+        text = EXTRA_NAMES_RE.sub(_third_party, text)
+        text = re.sub(r"\[EMPLOYEE_01\]\s+\[THEY/THEM\]", "[EMPLOYEE_01]", text)
+
+        rating_val = e.get("rating")
+        try:
+            rating_int = int(rating_val) if rating_val is not None and str(rating_val).strip() != "" else None
+            if rating_int is not None and not (1 <= rating_int <= 5):
+                rating_int = None
+        except (ValueError, TypeError):
+            rating_int = None
+
+        masked_entries.append(
+            {
+                "rater_token": token,
+                "original_group": e.get("rater_group", "Peer"),
+                "effective_group": eff_grp,
+                "k_anonymity_rolled_up": is_pooled,
+                "rating": rating_int,
+                "raw_comment": str(e.get("comment", "") or ""),
+                "masked_comment": text,
+                "redaction_count": len(redactions) - start_redactions,
+            }
+        )
+
+    return {
+        "employee_token": employee_token,
+        "role_title": context.get("role_title") or "People Manager",
+        "department": context.get("department") or "Operations",
+        "company_context": context.get("company_context") or "Mid-Sized Indian Enterprise",
+        "review_cycle": context.get("review_cycle") or "Developmental 360 Cycle",
+        "masked_entries": masked_entries,
+        "redactions": redactions,
+        "category_counts": category_counts,
+        "total_redactions": len(redactions),
+        "k_anonymity_active": k_anon_active,
+        "k_anonymity_summary": k_anon_summary,
+        "group_counts_raw": raw_counts,
+    }
+
+
+def render_highlighted_tokens(text: str) -> str:
+    escaped = html.escape(text)
+    return TOKEN_HIGHLIGHT_RE.sub(r'<span class="token-chip">\1</span>', escaped)
+
+
+def parse_csv_or_text(raw_text: str) -> list[dict[str, Any]]:
+    def norm_group(val: str) -> str:
+        low = val.strip().lower()
+        if "self" in low:
+            return "Self"
+        if "manager" in low or "supervisor" in low:
+            return "Manager"
+        if "report" in low or "subordinate" in low or low == "dr":
+            return "Direct Report"
+        return "Peer"
+
+    rows = list(csv.reader(io.StringIO(raw_text.strip())))
+    if not rows:
+        return []
+
+    start_idx = 0
+    g_col, r_col, c_col, n_col = 0, 1, 2, -1
+    header_low = [re.sub(r"[^a-z0-9_]", "", c.lower()) for c in rows[0]]
+    if any(h in ("rater_group", "ratergroup", "group", "comment", "feedback", "rating") for h in header_low):
+        start_idx = 1
+        for i, h in enumerate(header_low):
+            if h in ("rater_group", "ratergroup", "group", "relationship"):
+                g_col = i
+            elif h in ("rating", "score"):
+                r_col = i
+            elif h in ("comment", "feedback", "text", "response"):
+                c_col = i
+            elif h in ("rater_name", "ratername", "name"):
+                n_col = i
+
+    parsed: list[dict[str, Any]] = []
+    for cols in rows[start_idx:]:
+        if not any(c.strip() for c in cols):
+            continue
+        if len(cols) == 1 and "|" in cols[0]:
+            parts = [p.strip() for p in cols[0].split("|")]
+            grp = norm_group(parts[0])
+            rating = None
+            comment = parts[-1]
+            if len(parts) >= 3 and parts[1].isdigit() and 1 <= int(parts[1]) <= 5:
+                rating = int(parts[1])
+                comment = " | ".join(parts[2:])
+            parsed.append({"rater_name": "", "rater_group": grp, "rating": rating, "comment": comment})
+            continue
+
+        grp = norm_group(cols[g_col] if g_col < len(cols) else "Peer")
+        raw_r = cols[r_col].strip() if r_col < len(cols) else ""
+        rating = int(raw_r) if raw_r.isdigit() and 1 <= int(raw_r) <= 5 else None
+        comment = cols[c_col].strip() if c_col < len(cols) else (cols[1].strip() if len(cols) == 2 else "")
+        rname = cols[n_col].strip() if 0 <= n_col < len(cols) else ""
+        if comment:
+            parsed.append({"rater_name": rname, "rater_group": grp, "rating": rating, "comment": comment})
+    return parsed
+
+
+# ---------------------------------------------------------------------------
+# Gemini Structured Analysis Engine (Dynamic — Zero Hardcoded Outputs)
+# ---------------------------------------------------------------------------
+SYSTEM_INSTRUCTION = """You are a senior Organizational Development & HRBP specialist advising mid-sized Indian enterprises (300–2,000 employees).
+Analyze strictly anonymized 360-degree feedback to build explainable coaching insights, bias/fairness audits, and practical 30-60-90 day development plans.
+
+NON-NEGOTIABLE GUARDRAILS:
+1. DEVELOPMENT ONLY: Never produce bell-curve rankings, appraisal grades, increment recommendations, promotion scores, termination advice, or PIP triggers.
+2. TRACEABLE EVIDENCE: Every Consensus Strength, Blind Spot, and Divergence Gap MUST cite verbatim anonymized excerpts and exact rater tokens from the input.
+3. RESPECT K-ANONYMITY: If raters are pooled under "Combined Colleagues", refer to them ONLY as "Combined Colleagues".
+4. INDIAN WORKPLACE NUANCE: Detect culturally polite / hedged upward feedback (e.g., praising seniority first before softly mentioning last-minute reviews or micromanagement) and decode the underlying behavior constructively.
+5. BIAS AUDIT: Flag Trait Label, Recency Bias, Single-Rater Outlier, Gendered/Subjective Framing, and Hedged Upward Feedback with a Neutral Behavior-Based Rewrite.
+6. POSH / MISCONDUCT QUARANTINE: Isolate any harassment, unwelcome remarks about attire/boundaries, physical encroachment, workplace hostility, or brushed-off misconduct strictly inside `poshAlerts` and EXCLUDE it completely from strengths, blind spots, divergence gaps, IDP, and 1:1 coaching brief. Return [] if none found.
+7. PRACTICAL 30-60-90 DAY IDP: Provide 2–3 concrete actions per horizon tailored to Indian mid-market realities (On-the-Job Stretch, Internal Mentoring, Micro-Learning, Peer Shadowing) with observable success checkpoints.
+8. 1:1 COACHING BRIEF: Provide a warm opening script, 3 open-ended coaching questions with intent, constructive framing tips, and guardrails to avoid."""
+
+
+def get_gemini_api_key() -> str | None:
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            return str(st.secrets["GEMINI_API_KEY"]).strip()
+    except Exception:
+        pass
+    val = os.environ.get("GEMINI_API_KEY", "").strip()
+    return val if val and val != "MY_GEMINI_API_KEY" else None
+
+
+def get_gemini_model() -> str:
+    try:
+        if "GEMINI_MODEL" in st.secrets:
+            return str(st.secrets["GEMINI_MODEL"]).strip()
+    except Exception:
+        pass
+    return os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+
+
+def call_gemini_analysis(privacy_result: dict[str, Any]) -> dict[str, Any]:
+    api_key = get_gemini_api_key()
+    if not api_key:
+        raise RuntimeError(
+            "GEMINI_API_KEY is not configured. In Streamlit Community Cloud, add GEMINI_API_KEY in App Settings → Secrets."
+        )
+
+    client = genai.Client(api_key=api_key)
+    payload = {
+        "subject": privacy_result["employee_token"],
+        "roleTitle": privacy_result["role_title"],
+        "department": privacy_result["department"],
+        "companyContext": privacy_result["company_context"],
+        "reviewCycle": privacy_result["review_cycle"],
+        "kAnonymityActive": privacy_result["k_anonymity_active"],
+        "kAnonymitySummary": privacy_result["k_anonymity_summary"],
+        "feedbackEntries": [
+            {
+                "raterToken": m["rater_token"],
+                "effectiveGroup": m["effective_group"],
+                "rating": m["rating"],
+                "comment": m["masked_comment"],
+            }
+            for m in privacy_result["masked_entries"]
+            if m["masked_comment"].strip()
+        ],
+    }
+
+    prompt = f"""Analyze the following anonymized 360-degree feedback payload and return strictly valid JSON matching this exact structure:
+{{
+  "executiveSummary": "2-3 sentence coaching summary",
+  "metrics": {{
+    "objectivityScore": 0,
+    "objectivityRationale": "1 sentence explanation",
+    "raterAlignmentIndex": 0,
+    "alignmentLabel": "short alignment description",
+    "hedgedFeedbackCount": 0,
+    "biasFlagsCount": 0,
+    "poshAlertCount": 0
+  }},
+  "consensusStrengths": [
+    {{
+      "id": "str-1",
+      "theme": "Theme title",
+      "summary": "Behavioral summary",
+      "raterGroups": ["Peer", "Direct Report"],
+      "raterCount": 3,
+      "evidenceQuotes": [{{"raterToken": "[PEER_A]", "raterGroup": "Peer", "quote": "verbatim masked excerpt"}}]
+    }}
+  ],
+  "blindSpots": [
+    {{
+      "id": "bs-1",
+      "theme": "Blind spot title",
+      "summary": "Behavioral summary",
+      "selfVsOthersNote": "Perception gap explanation",
+      "raterGroups": ["Direct Report"],
+      "raterCount": 3,
+      "evidenceQuotes": [{{"raterToken": "[REPORT_A]", "raterGroup": "Direct Report", "quote": "verbatim masked excerpt"}}]
+    }}
+  ],
+  "divergenceGaps": [
+    {{
+      "id": "gap-1",
+      "comparisonLabel": "Self vs. Direct Reports",
+      "dimension": "Delegation & Review Cadence",
+      "groupAPerspective": "Perspective A",
+      "groupBPerspective": "Perspective B",
+      "coachingImplication": "Coaching implication"
+    }}
+  ],
+  "biasAudit": [
+    {{
+      "id": "bias-1",
+      "raterToken": "[MANAGER_01]",
+      "raterGroup": "Manager",
+      "biasType": "Trait Label | Recency Bias | Single-Rater Outlier | Gendered/Subjective Framing | Hedged Upward Feedback",
+      "severity": "High | Medium | Low",
+      "originalExcerpt": "verbatim masked excerpt",
+      "explanation": "Why flagged",
+      "neutralRewrite": "Objective behavior-based rewrite"
+    }}
+  ],
+  "poshAlerts": [
+    {{
+      "id": "posh-1",
+      "raterToken": "[COMBINED_COLLEAGUES_C]",
+      "category": "POSH / Workplace Hostility Disclosure",
+      "severity": "Critical | High",
+      "redactedExcerpt": "verbatim masked excerpt",
+      "rationale": "Why quarantined",
+      "recommendedHrAction": "Immediate confidential HR / IC routing step"
+    }}
+  ],
+  "idpPlan": {{
+    "focusGoal": "Overarching 90-day developmental goal",
+    "days30": [{{"id": "d30-1", "actionTitle": "...", "description": "...", "modality": "On-the-Job Stretch | Internal Mentoring | Micro-Learning | Peer Shadowing", "owner": "...", "successCheckpoint": "..."}}],
+    "days60": [{{"id": "d60-1", "actionTitle": "...", "description": "...", "modality": "...", "owner": "...", "successCheckpoint": "..."}}],
+    "days90": [{{"id": "d90-1", "actionTitle": "...", "description": "...", "modality": "...", "owner": "...", "successCheckpoint": "..."}}]
+  }},
+  "coachingBrief": {{
+    "openingScript": "Warm opening script for manager 1:1",
+    "coachingQuestions": [{{"id": "q1", "question": "...", "intent": "..."}}],
+    "constructiveFramingTips": ["tip 1", "tip 2", "tip 3"],
+    "thingsToAvoid": ["avoid 1", "avoid 2"]
+  }}
+}}
+
+ANONYMIZED INPUT PAYLOAD:
+{json.dumps(payload, indent=2)}"""
+
+    response = client.models.generate_content(
+        model=get_gemini_model(),
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_INSTRUCTION,
+            response_mime_type="application/json",
+        ),
+    )
+
+    raw_text = (response.text or "").strip()
+    if not raw_text:
+        raise RuntimeError("Gemini returned an empty response. Please retry.")
+
+    parsed = json.loads(raw_text)
+    parsed["generatedAt"] = datetime.now(timezone.utc).isoformat()
+    if "metrics" in parsed:
+        parsed["metrics"]["biasFlagsCount"] = len(parsed.get("biasAudit", []))
+        parsed["metrics"]["poshAlertCount"] = len(parsed.get("poshAlerts", []))
+    return parsed
+
+
+# ---------------------------------------------------------------------------
+# Session State Initialization
+# ---------------------------------------------------------------------------
+def add_audit_log(stage: str, actor: str, action: str, detail: str) -> None:
+    st.session_state.audit_log.insert(
+        0,
+        {
+            "Timestamp (UTC)": datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M:%S UTC"),
+            "Stage": stage,
+            "Actor": actor,
+            "Action": action,
+            "Detail": detail,
+        },
+    )
+
+
+def load_sample(case_key: str) -> None:
+    case = SAMPLE_CASES[case_key]
+    st.session_state.active_case = case_key
+    st.session_state.context = dict(case["context"])
+    st.session_state.entries = [dict(r) for r in case["entries"]]
+    st.session_state.analysis = None
+    st.session_state.bias_decisions = {}
+    st.session_state.sign_off = {
+        "approved": False,
+        "reviewer_name": "",
+        "reviewer_designation": "",
+        "posh_confirmed": False,
+        "advisory_confirmed": False,
+        "signed_at": None,
+    }
+    add_audit_log("Input", "HRBP Session", "Loaded Sample Case", case["label"])
+
+
+if "initialized" not in st.session_state:
+    st.session_state.initialized = True
+    st.session_state.audit_log = []
+    load_sample("case1")
+
+
+# Compute live Privacy Shield result
+privacy_result = run_privacy_shield(st.session_state.context, st.session_state.entries)
+analysis = st.session_state.analysis
+sign_off = st.session_state.sign_off
+
+
+# ---------------------------------------------------------------------------
+# Top Brand Header & DPDP Act (2023) Advisory Banner
+# ---------------------------------------------------------------------------
+st.markdown(f"### {APP_TITLE}")
+
+if sign_off["approved"]:
+    status_html = (
+        f'<span class="dpdp-status-approved">HRBP Approved &amp; Signed Off · '
+        f'{html.escape(sign_off["reviewer_name"])}</span>'
+    )
+elif analysis is not None:
+    status_html = '<span class="dpdp-status-draft">AI Advisory Draft — Pending HRBP Review</span>'
+else:
+    status_html = "<span>Pre-AI Privacy Shield Active · Zero Raw PII Transmitted</span>"
+
+st.markdown(
+    f"""
+    <div class="dpdp-banner">
+      <strong>DPDP Act (2023) Advisory:</strong> Outputs are strictly for developmental coaching
+      and 30-60-90 day growth planning—never automated performance ratings, increments, bell-curve
+      rankings, or PIP triggers. &nbsp;|&nbsp; {status_html}
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ---------------------------------------------------------------------------
+# 4-Step Human-in-the-Loop Workflow Tabs
+# ---------------------------------------------------------------------------
+tab1, tab2, tab3, tab4 = st.tabs(
+    [
+        "1. Feedback Input & Privacy Shield",
+        "2. Synthesis & Bias Audit",
+        "3. 30-60-90 Day IDP & 1:1 Brief",
+        "4. HRBP Sign-Off & Audit Log",
+    ]
+)
+
+
+# ===========================================================================
+# TAB 1: FEEDBACK INPUT & PRE-AI PRIVACY SHIELD
+# ===========================================================================
+with tab1:
+    st.subheader("Pre-Loaded Anonymized Indian HR Test Cases")
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("Load Sample Case 1 · Engineering Manager (Bengaluru SaaS)", use_container_width=True):
+            load_sample("case1")
+            st.rerun()
+    with c2:
+        if st.button("Load Sample Case 2 · Regional Sales Lead (Pune/Mumbai + POSH & k<3)", use_container_width=True):
+            load_sample("case2")
+            st.rerun()
+
+    st.markdown("#### Employee Role & Review Context")
+    ctx = st.session_state.context
+    r1c1, r1c2, r1c3 = st.columns(3)
+    ctx["employee_name"] = r1c1.text_input("Employee Name (Scrubbed Locally)", value=ctx["employee_name"])
+    ctx["employee_id"] = r1c2.text_input("Employee ID (Scrubbed Locally)", value=ctx["employee_id"])
+    ctx["role_title"] = r1c3.text_input("Role Title", value=ctx["role_title"])
+
+    r2c1, r2c2, r2c3 = st.columns(3)
+    ctx["department"] = r2c1.text_input("Department", value=ctx["department"])
+    ctx["company_context"] = r2c2.text_input("Enterprise Context", value=ctx["company_context"])
+    ctx["review_cycle"] = r2c3.text_input("Review Cycle", value=ctx["review_cycle"])
+
+    with st.expander("CSV Upload & Raw Text Paste Import (rater_group, rating, comment)"):
+        uploaded = st.file_uploader("Upload CSV file", type=["csv", "txt"])
+        if uploaded is not None:
+            parsed = parse_csv_or_text(uploaded.getvalue().decode("utf-8", errors="ignore"))
+            if parsed and st.button(f"Import {len(parsed)} rows from {uploaded.name}", type="primary"):
+                st.session_state.entries = parsed
+                st.session_state.analysis = None
+                add_audit_log("Input", "HRBP Session", "CSV Import", f"Loaded {len(parsed)} rows from {uploaded.name}")
+                st.rerun()
+
+        pasted = st.text_area(
+            "Or paste CSV / pipe-separated lines",
+            placeholder='rater_group,rating,comment\nManager,4,"Strong ownership; can delegate PR reviews earlier."',
+            height=110,
+        )
+        if st.button("Parse & Load Pasted Rows") and pasted.strip():
+            parsed = parse_csv_or_text(pasted)
+            if parsed:
+                st.session_state.entries = parsed
+                st.session_state.analysis = None
+                add_audit_log("Input", "HRBP Session", "Raw Paste Import", f"Loaded {len(parsed)} rows via paste")
+                st.rerun()
+            else:
+                st.warning("Could not parse valid rows. Use columns: rater_group, rating, comment.")
+
+    st.markdown("#### Interactive Rater Feedback Table (Add, Edit, or Remove Rows)")
+    df_entries = pd.DataFrame(st.session_state.entries)
+    edited_df = st.data_editor(
+        df_entries,
+        num_rows="dynamic",
+        use_container_width=True,
+        column_config={
+            "rater_name": st.column_config.TextColumn("Rater Name (Scrubbed)", width="small"),
+            "rater_group": st.column_config.SelectboxColumn(
+                "Rater Group", options=["Self", "Manager", "Peer", "Direct Report"], required=True, width="small"
+            ),
+            "rating": st.column_config.NumberColumn("Rating (1–5)", min_value=1, max_value=5, step=1, width="small"),
+            "comment": st.column_config.TextColumn("Open-Text Feedback Comment", width="large"),
+        },
+        key="feedback_editor",
+    )
+    st.session_state.entries = edited_df.fillna("").to_dict(orient="records")
+    privacy_result = run_privacy_shield(st.session_state.context, st.session_state.entries)
+
+    st.divider()
+    st.subheader("Pre-AI Privacy Shield & PII Masking Preview")
+    k_label = "k-Anonymity (<3) rollup active" if privacy_result["k_anonymity_active"] else "k-Anonymity (<3) satisfied"
+    st.markdown(
+        f"**{privacy_result['total_redactions']} PII items redacted** · {k_label} · "
+        f"**Only the Masked AI Payload is ever transmitted to Gemini**"
+    )
+
+    if privacy_result["category_counts"]:
+        summary_parts = [f"{cat}: **{cnt}**" for cat, cnt in privacy_result["category_counts"].items()]
+        st.caption("Redaction breakdown — " + " · ".join(summary_parts))
+
+    if privacy_result["k_anonymity_summary"]:
+        st.warning(f"Small-Group k-Anonymity Guard Active: {privacy_result['k_anonymity_summary']}")
+
+    preview_mode = st.radio(
+        "PII Masking Preview Toggle",
+        options=["Side-by-Side Diff (Raw vs. Masked AI Payload)", "Masked AI Payload Only", "Raw Input Only"],
+        horizontal=True,
+    )
+
+    for m in privacy_result["masked_entries"]:
+        header_line = (
+            f"<span class='mono-meta'>{html.escape(m['rater_token'])}</span> · "
+            f"<strong>{html.escape(m['effective_group'])}</strong> · "
+            f"Rating: {m['rating'] if m['rating'] is not None else 'N/A'}/5 · "
+            f"{m['redaction_count']} redactions"
+        )
+        if preview_mode.startswith("Side-by-Side"):
+            left, right = st.columns(2)
+            with left:
+                st.markdown(
+                    f"<div class='exec-card'><div style='font-size:12px;color:#64748B;margin-bottom:6px;'>Raw Input (Local Only) · {html.escape(m['original_group'])}</div>"
+                    f"<div style='font-size:14px;line-height:1.55;'>{html.escape(m['raw_comment'])}</div></div>",
+                    unsafe_allow_html=True,
+                )
+            with right:
+                st.markdown(
+                    f"<div class='exec-card'><div style='font-size:12px;margin-bottom:6px;'>{header_line}</div>"
+                    f"<div style='font-size:14px;line-height:1.55;'>{render_highlighted_tokens(m['masked_comment'])}</div></div>",
+                    unsafe_allow_html=True,
+                )
+        elif preview_mode.startswith("Masked"):
+            st.markdown(
+                f"<div class='exec-card'><div style='font-size:12px;margin-bottom:6px;'>{header_line}</div>"
+                f"<div style='font-size:14px;line-height:1.55;'>{render_highlighted_tokens(m['masked_comment'])}</div></div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                f"<div class='exec-card'><div style='font-size:12px;color:#64748B;margin-bottom:6px;'>{html.escape(m['original_group'])}</div>"
+                f"<div style='font-size:14px;line-height:1.55;'>{html.escape(m['raw_comment'])}</div></div>",
+                unsafe_allow_html=True,
+            )
+
+    if st.button("Run AI Synthesis & Bias Audit (Masked Payload Only)", type="primary"):
+        with st.spinner("Transmitting masked payload to Gemini and computing explainable synthesis, bias audit, and 30-60-90 IDP..."):
+            try:
+                add_audit_log(
+                    "Privacy",
+                    "Privacy Shield",
+                    "Masked Payload Transmitted",
+                    f"{privacy_result['total_redactions']} PII items redacted; {len(privacy_result['masked_entries'])} entries sent.",
+                )
+                result = call_gemini_analysis(privacy_result)
+                st.session_state.analysis = result
+                st.session_state.bias_decisions = {
+                    b["id"]: "pending" for b in result.get("biasAudit", [])
+                }
+                st.session_state.sign_off["approved"] = False
+                st.session_state.sign_off["signed_at"] = None
+                add_audit_log(
+                    "Synthesis",
+                    "Gemini Engine",
+                    "Draft Synthesis Generated",
+                    f"Objectivity {result['metrics']['objectivityScore']}% · Alignment {result['metrics']['raterAlignmentIndex']}% · {len(result.get('biasAudit', []))} bias flags · {len(result.get('poshAlerts', []))} POSH alerts.",
+                )
+                if result.get("poshAlerts"):
+                    add_audit_log(
+                        "POSH Escalation",
+                        "Safety Guardrail",
+                        "POSH Alert Quarantined",
+                        f"{len(result['poshAlerts'])} confidential item(s) excluded from IDP & coaching brief.",
+                    )
+                st.success("Synthesis complete! Open Tab 2 (Synthesis & Bias Audit) to inspect results.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Synthesis failed: {exc}")
+
+
+# ===========================================================================
+# TAB 2: SYNTHESIS & BIAS AUDIT
+# ===========================================================================
+with tab2:
+    if analysis is None:
+        st.info("Run **AI Synthesis & Bias Audit** in Tab 1 first to view explainable multi-rater synthesis and fairness metrics.")
+    else:
+        metrics = analysis["metrics"]
+        st.subheader(f"Developmental Synthesis · {privacy_result['employee_token']} — {privacy_result['role_title']}")
+        st.write(analysis["executiveSummary"])
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Behavior-vs.-Trait Objectivity", f"{metrics['objectivityScore']}%")
+        k2.metric("Rater Alignment Index", f"{metrics['raterAlignmentIndex']}%")
+        resolved_bias = sum(1 for v in st.session_state.bias_decisions.values() if v != "pending")
+        k3.metric("Bias Flags Reviewed", f"{resolved_bias}/{len(analysis.get('biasAudit', []))}")
+        posh_alerts = analysis.get("poshAlerts", [])
+        k4.metric("POSH / Misconduct Screen", f"{len(posh_alerts)} Quarantined" if posh_alerts else "Clear")
+        st.caption(f"{metrics['objectivityRationale']} · {metrics['alignmentLabel']}")
+
+        # Red HR-Only Confidential POSH Quarantine Card
+        if posh_alerts:
+            for alert in posh_alerts:
+                st.markdown(
+                    f"""
+                    <div class="posh-card">
+                      <strong>HR-ONLY CONFIDENTIAL ESCALATION · POSH / WORKPLACE MISCONDUCT QUARANTINE</strong>
+                      <div style="font-size:12px;margin-top:4px;">Excluded from Employee IDP &amp; 1:1 Coaching Brief · {html.escape(alert['category'])} · {html.escape(alert['raterToken'])} · Severity: {html.escape(alert['severity'])}</div>
+                      <div style="background:#FFFFFF;border:1px solid #FECACA;border-radius:6px;padding:10px 12px;margin:10px 0;font-size:14px;">
+                        &ldquo;{html.escape(alert['redactedExcerpt'])}&rdquo;
+                      </div>
+                      <div style="font-size:13px;"><strong>Why Quarantined:</strong> {html.escape(alert['rationale'])}</div>
+                      <div style="font-size:13px;margin-top:4px;"><strong>Recommended HR / IC Action:</strong> {html.escape(alert['recommendedHrAction'])}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+        col_s, col_b = st.columns(2)
+        with col_s:
+            st.markdown("#### Consensus Strengths")
+            for idx, item in enumerate(analysis.get("consensusStrengths", [])):
+                with st.container(border=True):
+                    new_theme = st.text_input("Theme", value=item["theme"], key=f"str_t_{idx}")
+                    new_sum = st.text_area("Summary", value=item["summary"], key=f"str_s_{idx}", height=85)
+                    item["theme"] = new_theme
+                    item["summary"] = new_sum
+                    st.caption(f"{item['raterCount']} raters · {', '.join(item.get('raterGroups', []))}")
+                    for ev in item.get("evidenceQuotes", []):
+                        st.markdown(
+                            f"<div class='evidence-box'><span class='mono-meta'>{html.escape(ev['raterToken'])}</span> · "
+                            f"{html.escape(ev['raterGroup'])}: &ldquo;{html.escape(ev['quote'])}&rdquo;</div>",
+                            unsafe_allow_html=True,
+                        )
+
+        with col_b:
+            st.markdown("#### Key Developmental Blind Spots")
+            for idx, item in enumerate(analysis.get("blindSpots", [])):
+                with st.container(border=True):
+                    new_theme = st.text_input("Theme", value=item["theme"], key=f"bs_t_{idx}")
+                    new_sum = st.text_area("Summary", value=item["summary"], key=f"bs_s_{idx}", height=85)
+                    item["theme"] = new_theme
+                    item["summary"] = new_sum
+                    st.caption(f"{item['raterCount']} raters · {', '.join(item.get('raterGroups', []))}")
+                    if item.get("selfVsOthersNote"):
+                        st.info(f"Perception Gap: {item['selfVsOthersNote']}")
+                    for ev in item.get("evidenceQuotes", []):
+                        st.markdown(
+                            f"<div class='evidence-box'><span class='mono-meta'>{html.escape(ev['raterToken'])}</span> · "
+                            f"{html.escape(ev['raterGroup'])}: &ldquo;{html.escape(ev['quote'])}&rdquo;</div>",
+                            unsafe_allow_html=True,
+                        )
+
+        if analysis.get("divergenceGaps"):
+            st.markdown("#### Cross-Rater Divergence Gaps")
+            for gap in analysis["divergenceGaps"]:
+                with st.container(border=True):
+                    st.markdown(f"**{gap['dimension']}** · `{gap['comparisonLabel']}`")
+                    gc1, gc2 = st.columns(2)
+                    gc1.write(f"**Perspective A:** {gap['groupAPerspective']}")
+                    gc2.write(f"**Perspective B:** {gap['groupBPerspective']}")
+                    st.caption(f"Coaching Implication: {gap['coachingImplication']}")
+
+        st.divider()
+        st.markdown("#### Built-In Bias, Cultural-Hedge & Fairness Audit")
+        bias_list = analysis.get("biasAudit", [])
+        bias_types = ["All"] + sorted({b["biasType"] for b in bias_list})
+        chosen_filter = st.selectbox("Filter Bias Category", bias_types)
+        filtered_bias = bias_list if chosen_filter == "All" else [b for b in bias_list if b["biasType"] == chosen_filter]
+
+        for flag in filtered_bias:
+            bid = flag["id"]
+            decision = st.session_state.bias_decisions.get(bid, "pending")
+            with st.container(border=True):
+                st.markdown(
+                    f"**{flag['biasType']}** · `{flag['raterToken']}` · {flag['raterGroup']} · "
+                    f"Severity: **{flag['severity']}** · Status: **{decision.title()}**"
+                )
+                bc1, bc2 = st.columns(2)
+                bc1.markdown(f"**Flagged Excerpt:**\n> \"{flag['originalExcerpt']}\"\n\n*Why flagged:* {flag['explanation']}")
+                bc2.markdown(f"**Neutral Behavior-Based Rewrite:**\n> \"{flag['neutralRewrite']}\"")
+                a1, a2, _ = st.columns([1.4, 1.4, 4])
+                if a1.button("Accept Rewrite", key=f"acc_{bid}", type="primary" if decision == "accepted" else "secondary"):
+                    st.session_state.bias_decisions[bid] = "accepted"
+                    st.session_state.sign_off["approved"] = False
+                    add_audit_log("Bias Review", "HRBP", "Accepted Neutral Rewrite", f"{flag['biasType']} ({flag['raterToken']})")
+                    st.rerun()
+                if a2.button("Dismiss Flag", key=f"dis_{bid}"):
+                    st.session_state.bias_decisions[bid] = "dismissed"
+                    st.session_state.sign_off["approved"] = False
+                    add_audit_log("Bias Review", "HRBP", "Dismissed Bias Flag", f"{flag['biasType']} ({flag['raterToken']})")
+                    st.rerun()
+
+
+# ===========================================================================
+# TAB 3: EDITABLE 30-60-90 DAY IDP & 1:1 COACHING BRIEF
+# ===========================================================================
+with tab3:
+    if analysis is None:
+        st.info("Run **AI Synthesis & Bias Audit** in Tab 1 to generate the editable 30-60-90 Day Development Plan and 1:1 Brief.")
+    else:
+        idp = analysis["idpPlan"]
+        brief = analysis["coachingBrief"]
+        st.subheader(f"Editable 30-60-90 Day Development Plan · {privacy_result['role_title']}")
+        if analysis.get("poshAlerts"):
+            st.caption(f"{len(analysis['poshAlerts'])} quarantined POSH alert(s) excluded from this plan.")
+
+        idp["focusGoal"] = st.text_area("90-Day Developmental Focus Goal", value=idp["focusGoal"], height=75)
+
+        for key, title in [
+            ("days30", "Days 1–30 · Immediate Rhythm & Clarity"),
+            ("days60", "Days 31–60 · Stretch Ownership & Practice"),
+            ("days90", "Days 61–90 · Sustained Habits & Checkpoints"),
+        ]:
+            st.markdown(f"#### {title}")
+            items = idp.get(key, [])
+            for idx, act in enumerate(items):
+                with st.container(border=True):
+                    c_title, c_mod = st.columns([2, 1])
+                    act["actionTitle"] = c_title.text_input("Action Title", value=act["actionTitle"], key=f"{key}_t_{idx}")
+                    modalities = ["On-the-Job Stretch", "Internal Mentoring", "Micro-Learning", "Peer Shadowing"]
+                    cur_idx = modalities.index(act["modality"]) if act["modality"] in modalities else 0
+                    act["modality"] = c_mod.selectbox("Modality", modalities, index=cur_idx, key=f"{key}_m_{idx}")
+                    act["description"] = st.text_area("Description", value=act["description"], key=f"{key}_d_{idx}", height=70)
+                    c_own, c_chk = st.columns(2)
+                    act["owner"] = c_own.text_input("Owner / Partner", value=act["owner"], key=f"{key}_o_{idx}")
+                    act["successCheckpoint"] = c_chk.text_input("Observable Success Checkpoint", value=act["successCheckpoint"], key=f"{key}_c_{idx}")
+
+            if st.button(f"+ Add Action to {title.split('·')[0].strip()}", key=f"add_{key}"):
+                items.append(
+                    {
+                        "id": f"custom-{key}-{len(items)+1}",
+                        "actionTitle": "New Coaching Action",
+                        "description": "Define concrete workplace behavior to practice.",
+                        "modality": "On-the-Job Stretch",
+                        "owner": "Employee + Manager",
+                        "successCheckpoint": "Verified in bi-weekly 1:1.",
+                    }
+                )
+                st.session_state.sign_off["approved"] = False
+                add_audit_log("IDP Edit", "HRBP", "Added Custom Action", title)
+                st.rerun()
+
+        st.divider()
+        st.subheader("Manager 1:1 Coaching Conversation Guide")
+        brief["openingScript"] = st.text_area("Recommended Opening Script", value=brief["openingScript"], height=100)
+        st.markdown("**Coaching Questions**")
+        for idx, q in enumerate(brief.get("coachingQuestions", [])):
+            q["question"] = st.text_input(f"Question {idx + 1}", value=q["question"], key=f"cq_{idx}")
+            st.caption(f"Intent: {q['intent']}")
+
+        tc1, tc2 = st.columns(2)
+        with tc1:
+            st.markdown("**Constructive Framing Tips**")
+            for tip in brief.get("constructiveFramingTips", []):
+                st.markdown(f"- {tip}")
+        with tc2:
+            st.markdown("**Guardrails — What to Avoid**")
+            for avoid in brief.get("thingsToAvoid", []):
+                st.markdown(f"- {avoid}")
+
+
+# ===========================================================================
+# TAB 4: MANDATORY HRBP SIGN-OFF & VERBATIM AUDIT LOG
+# ===========================================================================
+def build_final_markdown(analysis_data: dict[str, Any], priv: dict[str, Any], sign: dict[str, Any]) -> str:
+    idp = analysis_data["idpPlan"]
+    brief = analysis_data["coachingBrief"]
+    lines = [
+        f"# {APP_TITLE} — Human-Signed 30-60-90 Day IDP & 1:1 Brief",
+        "",
+        f"- **Subject Token:** {priv['employee_token']}",
+        f"- **Role:** {priv['role_title']} ({priv['department']})",
+        f"- **Review Cycle:** {priv['review_cycle']}",
+        f"- **Approved By:** {sign['reviewer_name']} ({sign['reviewer_designation']})",
+        f"- **Signed At:** {sign['signed_at']}",
+        "- **DPDP Act (2023) Notice:** Strictly an advisory developmental plan—never an automated rating, increment decision, bell-curve ranking, or PIP trigger.",
+        "",
+        "## Developmental Summary",
+        analysis_data["executiveSummary"],
+        "",
+        "## Consensus Strengths",
+    ]
+    for s in analysis_data.get("consensusStrengths", []):
+        lines.append(f"- **{s['theme']}** ({s['raterCount']} raters): {s['summary']}")
+    lines += ["", "## Key Developmental Blind Spots"]
+    for b in analysis_data.get("blindSpots", []):
+        lines.append(f"- **{b['theme']}** ({b['raterCount']} raters): {b['summary']}")
+    lines += ["", "## 30-60-90 Day Development Plan", f"**90-Day Focus Goal:** {idp['focusGoal']}"]
+    for key, label in [("days30", "Days 1–30"), ("days60", "Days 31–60"), ("days90", "Days 61–90")]:
+        lines += ["", f"### {label}"]
+        for a in idp.get(key, []):
+            lines.append(
+                f"- **{a['actionTitle']}** [{a['modality']} · Owner: {a['owner']}]: {a['description']} "
+                f"— *Success Checkpoint:* {a['successCheckpoint']}"
+            )
+    lines += [
+        "",
+        "## Manager 1:1 Coaching Conversation Guide",
+        f"**Opening Script:** \"{brief['openingScript']}\"",
+        "",
+        "### Coaching Questions",
+    ]
+    for idx, q in enumerate(brief.get("coachingQuestions", []), 1):
+        lines.append(f"{idx}. **{q['question']}** *(Intent: {q['intent']})*")
+    lines += ["", "### Constructive Framing Tips"]
+    for t in brief.get("constructiveFramingTips", []):
+        lines.append(f"- {t}")
+    return "\n".join(lines)
+
+
+with tab4:
+    if analysis is None:
+        st.info("Run **AI Synthesis & Bias Audit** in Tab 1 to complete HRBP verification and inspect the audit ledger.")
+    else:
+        st.subheader("Mandatory Human HRBP Approval Checkpoint")
+        has_posh = len(analysis.get("poshAlerts", [])) > 0
+
+        if not sign_off["approved"]:
+            if has_posh:
+                sign_off["posh_confirmed"] = st.checkbox(
+                    "I confirm this flagged POSH/misconduct item has been routed separately to HR / Internal Committee (IC) and excluded from the coaching plan.",
+                    value=sign_off["posh_confirmed"],
+                )
+            rc1, rc2 = st.columns(2)
+            sign_off["reviewer_name"] = rc1.text_input("Reviewing HRBP Full Name *", value=sign_off["reviewer_name"], placeholder="e.g. Kavita Nair")
+            sign_off["reviewer_designation"] = rc2.text_input("Designation / Function *", value=sign_off["reviewer_designation"], placeholder="e.g. Senior HRBP")
+            sign_off["advisory_confirmed"] = st.checkbox(
+                "I have verified the anonymized evidence and confirm this output is an advisory development plan—not an automated rating, increment decision, or PIP trigger.",
+                value=sign_off["advisory_confirmed"],
+            )
+
+            can_approve = (
+                len(sign_off["reviewer_name"].strip()) >= 2
+                and len(sign_off["reviewer_designation"].strip()) >= 2
+                and sign_off["advisory_confirmed"]
+                and (not has_posh or sign_off["posh_confirmed"])
+            )
+
+            if st.button("Approve & Sign Off", type="primary", disabled=not can_approve):
+                sign_off["approved"] = True
+                sign_off["signed_at"] = datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M:%S UTC")
+                add_audit_log(
+                    "Sign-Off",
+                    f"{sign_off['reviewer_name'].strip()} ({sign_off['reviewer_designation'].strip()})",
+                    "Approved & Signed Off",
+                    "DPDP developmental attestation confirmed; final exports unlocked.",
+                )
+                st.rerun()
+        else:
+            st.success(
+                f"Signed off by **{sign_off['reviewer_name']}** ({sign_off['reviewer_designation']}) at {sign_off['signed_at']}."
+            )
+            if st.button("Re-open Draft for Edits"):
+                sign_off["approved"] = False
+                sign_off["signed_at"] = None
+                add_audit_log("Sign-Off", sign_off["reviewer_name"], "Re-opened Draft", "Exports re-locked pending re-approval.")
+                st.rerun()
+
+        st.markdown("#### Final Export Controls (Locked Until Human HRBP Sign-Off)")
+        final_md = build_final_markdown(analysis, privacy_result, sign_off) if sign_off["approved"] else ""
+        ec1, ec2 = st.columns(2)
+        ec1.download_button(
+            "Download Final Human-Signed IDP & 1:1 Brief (.md)",
+            data=final_md,
+            file_name="human_signed_30_60_90_idp.md",
+            mime="text/markdown",
+            disabled=not sign_off["approved"],
+            use_container_width=True,
+        )
+        ec2.download_button(
+            "Download Governance Audit Trail (.json)",
+            data=json.dumps(
+                {
+                    "app": APP_TITLE,
+                    "signOff": sign_off,
+                    "privacySummary": {
+                        "totalRedactions": privacy_result["total_redactions"],
+                        "kAnonymityActive": privacy_result["k_anonymity_active"],
+                        "kAnonymitySummary": privacy_result["k_anonymity_summary"],
+                    },
+                    "biasDecisions": st.session_state.bias_decisions,
+                    "auditLog": st.session_state.audit_log,
+                },
+                indent=2,
+            ),
+            file_name="hrbp_audit_log.json",
+            mime="application/json",
+            disabled=not sign_off["approved"],
+            use_container_width=True,
+        )
+
+        st.divider()
+        st.subheader("Verbatim Evidence & Governance Audit Ledger")
+        at1, at2, at3 = st.tabs(["PII Redactions & k-Anonymity", "Bias Flag Decisions", "HRBP Decision Audit Trail"])
+
+        with at1:
+            if privacy_result["k_anonymity_summary"]:
+                st.warning(privacy_result["k_anonymity_summary"])
+            st.dataframe(pd.DataFrame(privacy_result["redactions"]), use_container_width=True, hide_index=True)
+
+        with at2:
+            bias_rows = [
+                {
+                    "Rater Token": b["raterToken"],
+                    "Bias Type": b["biasType"],
+                    "Decision": st.session_state.bias_decisions.get(b["id"], "pending").title(),
+                    "Adopted / Original Text": (
+                        b["neutralRewrite"]
+                        if st.session_state.bias_decisions.get(b["id"]) == "accepted"
+                        else b["originalExcerpt"]
+                    ),
+                }
+                for b in analysis.get("biasAudit", [])
+            ]
+            st.dataframe(pd.DataFrame(bias_rows), use_container_width=True, hide_index=True)
+
+        with at3:
+            st.dataframe(pd.DataFrame(st.session_state.audit_log), use_container_width=True, hide_index=True)
