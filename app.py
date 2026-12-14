@@ -317,11 +317,25 @@ def run_privacy_shield(context: dict[str, str], entries: list[dict[str, Any]]) -
             }
         )
 
+    valid_groups = ("Self", "Manager", "Peer", "Direct Report")
+
+    def _safe_group(val: Any) -> str:
+        s = str(val or "").strip()
+        if s in valid_groups:
+            return s
+        low = s.lower()
+        if "self" in low:
+            return "Self"
+        if "manager" in low or "supervisor" in low:
+            return "Manager"
+        if "report" in low or "subordinate" in low or low == "dr":
+            return "Direct Report"
+        return "Peer"
+
     raw_counts = {"Self": 0, "Manager": 0, "Peer": 0, "Direct Report": 0}
     for e in entries:
-        grp = e.get("rater_group", "Peer")
-        if grp in raw_counts:
-            raw_counts[grp] += 1
+        grp = _safe_group(e.get("rater_group"))
+        raw_counts[grp] += 1
 
     peer_small = 0 < raw_counts["Peer"] < 3
     dr_small = 0 < raw_counts["Direct Report"] < 3
@@ -350,11 +364,11 @@ def run_privacy_shield(context: dict[str, str], entries: list[dict[str, Any]]) -
     rater_name_map: dict[str, str] = {}
 
     for e in entries:
-        orig_grp = e.get("rater_group", "Peer")
+        orig_grp = _safe_group(e.get("rater_group"))
         is_pooled = k_anon_active and orig_grp in ("Peer", "Direct Report")
         eff_grp = "Combined Colleagues" if is_pooled else orig_grp
-        idx = group_counters[eff_grp]
-        group_counters[eff_grp] += 1
+        idx = group_counters.get(eff_grp, 0)
+        group_counters[eff_grp] = idx + 1
 
         if eff_grp == "Self":
             token = "[SELF_01]"
@@ -455,7 +469,7 @@ def run_privacy_shield(context: dict[str, str], entries: list[dict[str, Any]]) -
         masked_entries.append(
             {
                 "rater_token": token,
-                "original_group": e.get("rater_group", "Peer"),
+                "original_group": _safe_group(e.get("rater_group")),
                 "effective_group": eff_grp,
                 "k_anonymity_rolled_up": is_pooled,
                 "rating": rating_int,
@@ -539,6 +553,67 @@ def parse_csv_or_text(raw_text: str) -> list[dict[str, Any]]:
         if comment:
             parsed.append({"rater_name": rname, "rater_group": grp, "rating": rating, "comment": comment})
     return parsed
+
+
+def parse_csv_batches(raw_text: str) -> list[dict[str, Any]]:
+    rows = list(csv.reader(io.StringIO(raw_text.strip())))
+    if len(rows) < 2:
+        return []
+    header_low = [re.sub(r"[^a-z0-9_]", "", c.lower()) for c in rows[0]]
+    en_col = next((i for i, h in enumerate(header_low) if h in ("employee_name", "employeename", "employee")), -1)
+    eid_col = next((i for i, h in enumerate(header_low) if h in ("employee_id", "employeeid", "emp_id")), -1)
+    if en_col == -1 and eid_col == -1:
+        return []
+
+    role_col = next((i for i, h in enumerate(header_low) if h in ("role_title", "roletitle", "designation")), -1)
+    dept_col = next((i for i, h in enumerate(header_low) if h in ("department", "dept")), -1)
+    comp_col = next((i for i, h in enumerate(header_low) if h in ("company_context", "companycontext", "company")), -1)
+    g_col = next((i for i, h in enumerate(header_low) if h in ("rater_group", "ratergroup", "group")), -1)
+    r_col = next((i for i, h in enumerate(header_low) if h in ("rating", "score")), -1)
+    c_col = next((i for i, h in enumerate(header_low) if h in ("comment", "feedback", "text")), -1)
+    n_col = next((i for i, h in enumerate(header_low) if h in ("rater_name", "ratername", "rater")), -1)
+
+    def _norm_grp(val: str) -> str:
+        low = val.strip().lower()
+        if "self" in low:
+            return "Self"
+        if "manager" in low or "supervisor" in low:
+            return "Manager"
+        if "report" in low or "subordinate" in low or low == "dr":
+            return "Direct Report"
+        return "Peer"
+
+    batches: dict[str, dict[str, Any]] = {}
+    for cols in rows[1:]:
+        if not any(c.strip() for c in cols):
+            continue
+        comment = cols[c_col].strip() if 0 <= c_col < len(cols) else ""
+        if not comment:
+            continue
+        ename = cols[en_col].strip() if 0 <= en_col < len(cols) else ""
+        eid = cols[eid_col].strip() if 0 <= eid_col < len(cols) else ""
+        key = f"{eid.lower()}|{ename.lower()}"
+        if key not in batches:
+            batches[key] = {
+                "employee_name": ename or eid or f"Employee {len(batches) + 1}",
+                "employee_id": eid,
+                "role_title": cols[role_col].strip() if 0 <= role_col < len(cols) else "",
+                "department": cols[dept_col].strip() if 0 <= dept_col < len(cols) else "",
+                "company_context": cols[comp_col].strip() if 0 <= comp_col < len(cols) else "",
+                "review_cycle": "H2 FY26 Developmental 360",
+                "entries": [],
+            }
+        raw_r = cols[r_col].strip() if 0 <= r_col < len(cols) else ""
+        rating = int(raw_r) if raw_r.isdigit() and 1 <= int(raw_r) <= 5 else None
+        batches[key]["entries"].append(
+            {
+                "rater_name": cols[n_col].strip() if 0 <= n_col < len(cols) else "",
+                "rater_group": _norm_grp(cols[g_col] if 0 <= g_col < len(cols) else "Peer"),
+                "rating": rating,
+                "comment": comment,
+            }
+        )
+    return list(batches.values())
 
 
 # ---------------------------------------------------------------------------
@@ -913,28 +988,229 @@ ANONYMIZED INPUT PAYLOAD:
             f"Gemini is temporarily unavailable and no Groq fallback succeeded. Please wait 15 seconds and retry. Details: {last_err}"
         )
 
-    parsed["_providerUsed"] = provider_used
-    parsed["generatedAt"] = datetime.now(timezone.utc).isoformat()
-    parsed.setdefault("executiveSummary", "")
-    parsed.setdefault("consensusStrengths", [])
-    parsed.setdefault("blindSpots", [])
-    parsed.setdefault("divergenceGaps", [])
-    parsed.setdefault("biasAudit", [])
-    parsed.setdefault("poshAlerts", [])
-    parsed.setdefault("idpPlan", {"focusGoal": "", "days30": [], "days60": [], "days90": []})
-    parsed.setdefault(
-        "coachingBrief",
-        {"openingScript": "", "coachingQuestions": [], "constructiveFramingTips": [], "thingsToAvoid": []},
-    )
-    metrics = parsed.setdefault("metrics", {})
-    metrics.setdefault("objectivityScore", 70)
-    metrics.setdefault("objectivityRationale", "")
-    metrics.setdefault("raterAlignmentIndex", 70)
-    metrics.setdefault("alignmentLabel", "Moderate Alignment")
-    metrics.setdefault("hedgedFeedbackCount", 0)
-    metrics["biasFlagsCount"] = len(parsed.get("biasAudit", []))
-    metrics["poshAlertCount"] = len(parsed.get("poshAlerts", []))
-    return parsed
+    return normalize_analysis_payload(parsed, provider_used)
+
+
+def _safe_int(val: Any, default: int = 0, lo: int | None = None, hi: int | None = None) -> int:
+    try:
+        if isinstance(val, str):
+            m = re.search(r"-?\d+", val)
+            num = int(m.group(0)) if m else default
+        else:
+            num = int(round(float(val)))
+    except Exception:
+        num = default
+    if lo is not None:
+        num = max(lo, num)
+    if hi is not None:
+        num = min(hi, num)
+    return num
+
+
+def _norm_quotes(raw_list: Any) -> list[dict[str, str]]:
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw_list:
+        if isinstance(item, dict):
+            quote_text = str(item.get("quote") or item.get("excerpt") or item.get("text") or "").strip()
+            if quote_text:
+                out.append(
+                    {
+                        "raterToken": str(item.get("raterToken") or item.get("rater_token") or "[RATER]"),
+                        "raterGroup": str(item.get("raterGroup") or item.get("rater_group") or "Rater"),
+                        "quote": quote_text,
+                    }
+                )
+        elif isinstance(item, str) and item.strip():
+            out.append({"raterToken": "[RATER]", "raterGroup": "Rater", "quote": item.strip()})
+    return out
+
+
+def _norm_actions(raw_list: Any, prefix: str) -> list[dict[str, str]]:
+    if not isinstance(raw_list, list):
+        return []
+    valid_modalities = ("On-the-Job Stretch", "Internal Mentoring", "Micro-Learning", "Peer Shadowing")
+    out: list[dict[str, str]] = []
+    for i, item in enumerate(raw_list):
+        if isinstance(item, dict):
+            mod = str(item.get("modality") or "On-the-Job Stretch")
+            if mod not in valid_modalities:
+                mod = "On-the-Job Stretch"
+            out.append(
+                {
+                    "id": str(item.get("id") or f"{prefix}-{i + 1}"),
+                    "actionTitle": str(item.get("actionTitle") or item.get("title") or item.get("action") or f"Action {i + 1}"),
+                    "description": str(item.get("description") or item.get("details") or ""),
+                    "modality": mod,
+                    "owner": str(item.get("owner") or "Employee + Manager"),
+                    "successCheckpoint": str(item.get("successCheckpoint") or item.get("checkpoint") or item.get("metric") or ""),
+                }
+            )
+        elif isinstance(item, str) and item.strip():
+            out.append(
+                {
+                    "id": f"{prefix}-{i + 1}",
+                    "actionTitle": f"Development Action {i + 1}",
+                    "description": item.strip(),
+                    "modality": "On-the-Job Stretch",
+                    "owner": "Employee + Manager",
+                    "successCheckpoint": "Reviewed in bi-weekly manager 1:1.",
+                }
+            )
+    return out
+
+
+def normalize_analysis_payload(parsed: Any, provider_used: str = "AI Engine") -> dict[str, Any]:
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    strengths = []
+    for i, s in enumerate(parsed.get("consensusStrengths") if isinstance(parsed.get("consensusStrengths"), list) else []):
+        if isinstance(s, dict):
+            r_groups = s.get("raterGroups")
+            strengths.append(
+                {
+                    "id": str(s.get("id") or f"str-{i + 1}"),
+                    "theme": str(s.get("theme") or s.get("title") or f"Strength {i + 1}"),
+                    "summary": str(s.get("summary") or s.get("description") or ""),
+                    "raterGroups": [str(g) for g in r_groups] if isinstance(r_groups, list) else [],
+                    "raterCount": _safe_int(s.get("raterCount"), 1, 1, 100),
+                    "evidenceQuotes": _norm_quotes(s.get("evidenceQuotes")),
+                }
+            )
+
+    blind_spots = []
+    for i, b in enumerate(parsed.get("blindSpots") if isinstance(parsed.get("blindSpots"), list) else []):
+        if isinstance(b, dict):
+            r_groups = b.get("raterGroups")
+            blind_spots.append(
+                {
+                    "id": str(b.get("id") or f"bs-{i + 1}"),
+                    "theme": str(b.get("theme") or b.get("title") or f"Blind Spot {i + 1}"),
+                    "summary": str(b.get("summary") or b.get("description") or ""),
+                    "selfVsOthersNote": str(b.get("selfVsOthersNote") or b.get("perceptionGap") or ""),
+                    "raterGroups": [str(g) for g in r_groups] if isinstance(r_groups, list) else [],
+                    "raterCount": _safe_int(b.get("raterCount"), 1, 1, 100),
+                    "evidenceQuotes": _norm_quotes(b.get("evidenceQuotes")),
+                }
+            )
+
+    div_gaps = []
+    for i, g in enumerate(parsed.get("divergenceGaps") if isinstance(parsed.get("divergenceGaps"), list) else []):
+        if isinstance(g, dict):
+            div_gaps.append(
+                {
+                    "id": str(g.get("id") or f"gap-{i + 1}"),
+                    "comparisonLabel": str(g.get("comparisonLabel") or g.get("comparison") or "Cross-Rater Gap"),
+                    "dimension": str(g.get("dimension") or g.get("theme") or f"Dimension {i + 1}"),
+                    "groupAPerspective": str(g.get("groupAPerspective") or g.get("perspectiveA") or ""),
+                    "groupBPerspective": str(g.get("groupBPerspective") or g.get("perspectiveB") or ""),
+                    "coachingImplication": str(g.get("coachingImplication") or g.get("implication") or ""),
+                    "evidenceQuotes": _norm_quotes(g.get("evidenceQuotes")),
+                }
+            )
+
+    bias_audit = []
+    seen_bias_ids: set[str] = set()
+    for i, b in enumerate(parsed.get("biasAudit") if isinstance(parsed.get("biasAudit"), list) else []):
+        if isinstance(b, dict):
+            bid = str(b.get("id") or f"bias-{i + 1}")
+            if bid in seen_bias_ids:
+                bid = f"{bid}-{i + 1}"
+            seen_bias_ids.add(bid)
+            sev = str(b.get("severity") or "Medium")
+            if sev not in ("High", "Medium", "Low"):
+                sev = "Medium"
+            bias_audit.append(
+                {
+                    "id": bid,
+                    "raterToken": str(b.get("raterToken") or "[RATER]"),
+                    "raterGroup": str(b.get("raterGroup") or "Peer"),
+                    "biasType": str(b.get("biasType") or "Trait Label"),
+                    "severity": sev,
+                    "originalExcerpt": str(b.get("originalExcerpt") or b.get("excerpt") or ""),
+                    "explanation": str(b.get("explanation") or b.get("rationale") or ""),
+                    "neutralRewrite": str(b.get("neutralRewrite") or b.get("rewrite") or ""),
+                }
+            )
+
+    posh_alerts = []
+    for i, p in enumerate(parsed.get("poshAlerts") if isinstance(parsed.get("poshAlerts"), list) else []):
+        if isinstance(p, dict):
+            sev = "Critical" if str(p.get("severity") or "") == "Critical" else "High"
+            posh_alerts.append(
+                {
+                    "id": str(p.get("id") or f"posh-{i + 1}"),
+                    "raterToken": str(p.get("raterToken") or "[RATER]"),
+                    "category": str(p.get("category") or "POSH / Workplace Misconduct Disclosure"),
+                    "severity": sev,
+                    "redactedExcerpt": str(p.get("redactedExcerpt") or p.get("excerpt") or ""),
+                    "rationale": str(p.get("rationale") or ""),
+                    "recommendedHrAction": str(
+                        p.get("recommendedHrAction")
+                        or "Route confidentially to HR / Internal Committee (IC) and exclude from employee coaching plan."
+                    ),
+                }
+            )
+
+    raw_idp = parsed.get("idpPlan") if isinstance(parsed.get("idpPlan"), dict) else {}
+    raw_brief = parsed.get("coachingBrief") if isinstance(parsed.get("coachingBrief"), dict) else {}
+    raw_metrics = parsed.get("metrics") if isinstance(parsed.get("metrics"), dict) else {}
+
+    questions = []
+    for i, q in enumerate(raw_brief.get("coachingQuestions") if isinstance(raw_brief.get("coachingQuestions"), list) else []):
+        if isinstance(q, dict):
+            questions.append(
+                {
+                    "id": str(q.get("id") or f"q-{i + 1}"),
+                    "question": str(q.get("question") or ""),
+                    "intent": str(q.get("intent") or "Explore observable behaviors constructively."),
+                }
+            )
+        elif isinstance(q, str) and q.strip():
+            questions.append(
+                {
+                    "id": f"q-{i + 1}",
+                    "question": q.strip(),
+                    "intent": "Explore observable behaviors constructively.",
+                }
+            )
+
+    tips = raw_brief.get("constructiveFramingTips")
+    avoids = raw_brief.get("thingsToAvoid")
+
+    return {
+        "_providerUsed": str(parsed.get("_providerUsed") or provider_used),
+        "generatedAt": str(parsed.get("generatedAt") or datetime.now(timezone.utc).isoformat()),
+        "executiveSummary": str(parsed.get("executiveSummary") or ""),
+        "metrics": {
+            "objectivityScore": _safe_int(raw_metrics.get("objectivityScore"), 70, 0, 100),
+            "objectivityRationale": str(raw_metrics.get("objectivityRationale") or ""),
+            "raterAlignmentIndex": _safe_int(raw_metrics.get("raterAlignmentIndex"), 70, 0, 100),
+            "alignmentLabel": str(raw_metrics.get("alignmentLabel") or "Moderate Alignment"),
+            "hedgedFeedbackCount": _safe_int(raw_metrics.get("hedgedFeedbackCount"), 0, 0, 100),
+            "biasFlagsCount": len(bias_audit),
+            "poshAlertCount": len(posh_alerts),
+        },
+        "consensusStrengths": strengths,
+        "blindSpots": blind_spots,
+        "divergenceGaps": div_gaps,
+        "biasAudit": bias_audit,
+        "poshAlerts": posh_alerts,
+        "idpPlan": {
+            "focusGoal": str(raw_idp.get("focusGoal") or ""),
+            "days30": _norm_actions(raw_idp.get("days30"), "d30"),
+            "days60": _norm_actions(raw_idp.get("days60"), "d60"),
+            "days90": _norm_actions(raw_idp.get("days90"), "d90"),
+        },
+        "coachingBrief": {
+            "openingScript": str(raw_brief.get("openingScript") or ""),
+            "coachingQuestions": questions,
+            "constructiveFramingTips": [str(t) for t in tips] if isinstance(tips, list) else [],
+            "thingsToAvoid": [str(a) for a in avoids] if isinstance(avoids, list) else [],
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -979,6 +1255,8 @@ if "initialized" not in st.session_state:
 
 # Compute live Privacy Shield result
 privacy_result = run_privacy_shield(st.session_state.context, st.session_state.entries)
+if st.session_state.analysis is not None:
+    st.session_state.analysis = normalize_analysis_payload(st.session_state.analysis)
 analysis = st.session_state.analysis
 sign_off = st.session_state.sign_off
 
@@ -1050,15 +1328,49 @@ with tab1:
     ctx["company_context"] = r2c2.text_input("Enterprise Context", value=ctx["company_context"])
     ctx["review_cycle"] = r2c3.text_input("Review Cycle", value=ctx["review_cycle"])
 
-    with st.expander("CSV Upload & Raw Text Paste Import (rater_group, rating, comment)"):
+    with st.expander("CSV Upload & Raw Text Paste Import (Single or Multi-Employee CSV)"):
+        sample_csv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public", "sample_360_multi_employee_test.csv")
+        if os.path.exists(sample_csv_path):
+            with open(sample_csv_path, "rb") as _f:
+                st.download_button(
+                    "Download 5-Employee Test CSV (45 Raters)",
+                    data=_f.read(),
+                    file_name="sample_360_multi_employee_test.csv",
+                    mime="text/csv",
+                )
+
         uploaded = st.file_uploader("Upload CSV file", type=["csv", "txt"])
         if uploaded is not None:
-            parsed = parse_csv_or_text(uploaded.getvalue().decode("utf-8", errors="ignore"))
-            if parsed and st.button(f"Import {len(parsed)} rows from {uploaded.name}", type="primary"):
-                st.session_state.entries = parsed
-                st.session_state.analysis = None
-                add_audit_log("Input", "HRBP Session", "CSV Import", f"Loaded {len(parsed)} rows from {uploaded.name}")
-                st.rerun()
+            raw_csv_text = uploaded.getvalue().decode("utf-8", errors="ignore")
+            batches = parse_csv_batches(raw_csv_text)
+            if batches:
+                st.session_state.uploaded_batches = batches
+                selected_idx = st.selectbox(
+                    f"Select Employee from {uploaded.name} ({len(batches)} employees detected)",
+                    options=list(range(len(batches))),
+                    format_func=lambda i: f"{batches[i]['employee_name']} — {batches[i]['role_title']} ({len(batches[i]['entries'])} raters)",
+                )
+                if st.button(f"Load {batches[selected_idx]['employee_name']} ({len(batches[selected_idx]['entries'])} raters)", type="primary"):
+                    chosen = batches[selected_idx]
+                    st.session_state.context = {
+                        "employee_name": chosen["employee_name"],
+                        "employee_id": chosen["employee_id"] or st.session_state.context["employee_id"],
+                        "role_title": chosen["role_title"] or st.session_state.context["role_title"],
+                        "department": chosen["department"] or st.session_state.context["department"],
+                        "company_context": chosen["company_context"] or st.session_state.context["company_context"],
+                        "review_cycle": chosen["review_cycle"],
+                    }
+                    st.session_state.entries = chosen["entries"]
+                    st.session_state.analysis = None
+                    add_audit_log("Input", "HRBP Session", "Multi-Employee CSV Import", f"Loaded {chosen['employee_name']} ({len(chosen['entries'])} rows) from {uploaded.name}")
+                    st.rerun()
+            else:
+                parsed = parse_csv_or_text(raw_csv_text)
+                if parsed and st.button(f"Import {len(parsed)} rows from {uploaded.name}", type="primary"):
+                    st.session_state.entries = parsed
+                    st.session_state.analysis = None
+                    add_audit_log("Input", "HRBP Session", "CSV Import", f"Loaded {len(parsed)} rows from {uploaded.name}")
+                    st.rerun()
 
         pasted = st.text_area(
             "Or paste CSV / pipe-separated lines",
@@ -1076,7 +1388,10 @@ with tab1:
                 st.warning("Could not parse valid rows. Use columns: rater_group, rating, comment.")
 
     st.markdown("#### Interactive Rater Feedback Table (Add, Edit, or Remove Rows)")
-    df_entries = pd.DataFrame(st.session_state.entries)
+    df_entries = pd.DataFrame(
+        st.session_state.entries,
+        columns=["rater_name", "rater_group", "rating", "comment"],
+    )
     edited_df = st.data_editor(
         df_entries,
         num_rows="dynamic",
@@ -1091,7 +1406,28 @@ with tab1:
         },
         key="feedback_editor",
     )
-    st.session_state.entries = edited_df.fillna("").to_dict(orient="records")
+    cleaned_entries: list[dict[str, Any]] = []
+    for row in edited_df.to_dict(orient="records"):
+        raw_rating = row.get("rating")
+        try:
+            rating_val = int(raw_rating) if raw_rating is not None and not pd.isna(raw_rating) and str(raw_rating).strip() != "" else None
+        except Exception:
+            rating_val = None
+        raw_grp = row.get("rater_group")
+        grp_val = str(raw_grp).strip() if raw_grp is not None and not pd.isna(raw_grp) and str(raw_grp).strip() else "Peer"
+        raw_name = row.get("rater_name")
+        name_val = str(raw_name).strip() if raw_name is not None and not pd.isna(raw_name) else ""
+        raw_cmt = row.get("comment")
+        cmt_val = str(raw_cmt) if raw_cmt is not None and not pd.isna(raw_cmt) else ""
+        cleaned_entries.append(
+            {
+                "rater_name": name_val,
+                "rater_group": grp_val,
+                "rating": rating_val,
+                "comment": cmt_val,
+            }
+        )
+    st.session_state.entries = cleaned_entries
     privacy_result = run_privacy_shield(st.session_state.context, st.session_state.entries)
 
     st.divider()

@@ -435,6 +435,28 @@ async function startServer() {
     }
   });
 
+  app.get('/api/download-sample-csv', async (_req, res) => {
+    try {
+      const { default: fs } = await import('fs');
+      const csvPath = path.resolve(
+        __dirname,
+        'public',
+        'sample_360_multi_employee_test.csv'
+      );
+      const buf = fs.readFileSync(csvPath);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="sample_360_multi_employee_test.csv"'
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(buf.length));
+      res.status(200).send(buf);
+    } catch {
+      res.status(404).json({ error: 'Sample test CSV file not found.' });
+    }
+  });
+
   app.post('/api/analyze', async (req, res) => {
     try {
       const geminiApiKey = process.env.GEMINI_API_KEY?.trim();

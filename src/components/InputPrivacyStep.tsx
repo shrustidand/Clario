@@ -13,7 +13,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { SAMPLE_CASES } from '../data/sampleCases.ts';
-import { parseFeedbackImport } from '../lib/csvParser.ts';
+import { parseFeedbackImport, type ImportedEmployeeBatch } from '../lib/csvParser.ts';
 import type {
   EmployeeContext,
   FeedbackEntry,
@@ -34,7 +34,11 @@ interface InputPrivacyStepProps {
   onAddEntry: () => void;
   onUpdateEntry: (id: string, patch: Partial<FeedbackEntry>) => void;
   onDeleteEntry: (id: string) => void;
-  onImportEntries: (entries: FeedbackEntry[], sourceLabel: string) => void;
+  onImportEntries: (
+    entries: FeedbackEntry[],
+    sourceLabel: string,
+    contextPatch?: Partial<EmployeeContext>
+  ) => void;
   onRunAnalysis: () => void;
 }
 
@@ -84,14 +88,40 @@ export function InputPrivacyStep({
   const [showImportPanel, setShowImportPanel] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [importFeedback, setImportFeedback] = useState<string | null>(null);
+  const [uploadedBatches, setUploadedBatches] = useState<ImportedEmployeeBatch[]>([]);
+  const [activeBatchKey, setActiveBatchKey] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const applyBatch = (batch: ImportedEmployeeBatch, sourceLabel: string) => {
+    setActiveBatchKey(batch.key);
+    onImportEntries(batch.entries, `${sourceLabel} — ${batch.employeeName}`, {
+      employeeName: batch.employeeName,
+      employeeId: batch.employeeId || context.employeeId,
+      roleTitle: batch.roleTitle || context.roleTitle,
+      department: batch.department || context.department,
+      companyContext: batch.companyContext || context.companyContext,
+      reviewCycle: batch.reviewCycle || context.reviewCycle,
+    });
+  };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const text = await file.text();
-    const { entries: parsed, warnings } = parseFeedbackImport(text);
-    if (parsed.length > 0) {
+    const { entries: parsed, warnings, employeeBatches } = parseFeedbackImport(text);
+    if (employeeBatches.length > 0) {
+      setUploadedBatches(employeeBatches);
+      applyBatch(employeeBatches[0], `CSV upload (${file.name})`);
+      const totalRows = employeeBatches.reduce((sum, b) => sum + b.entries.length, 0);
+      setImportFeedback(
+        employeeBatches.length > 1
+          ? `Imported ${totalRows} rows across ${employeeBatches.length} employees from ${file.name}. Use the employee switcher below to review each person.`
+          : `Imported ${totalRows} feedback rows for ${employeeBatches[0].employeeName} from ${file.name}.`
+      );
+      setShowImportPanel(false);
+    } else if (parsed.length > 0) {
+      setUploadedBatches([]);
+      setActiveBatchKey(null);
       onImportEntries(parsed, `CSV upload (${file.name})`);
       setImportFeedback(
         `Imported ${parsed.length} feedback rows from ${file.name}.${warnings.length ? ` ${warnings[0]}` : ''}`
@@ -104,8 +134,21 @@ export function InputPrivacyStep({
   };
 
   const handlePasteImport = () => {
-    const { entries: parsed, warnings } = parseFeedbackImport(pasteText);
-    if (parsed.length > 0) {
+    const { entries: parsed, warnings, employeeBatches } = parseFeedbackImport(pasteText);
+    if (employeeBatches.length > 0) {
+      setUploadedBatches(employeeBatches);
+      applyBatch(employeeBatches[0], 'Raw CSV paste');
+      setPasteText('');
+      const totalRows = employeeBatches.reduce((sum, b) => sum + b.entries.length, 0);
+      setImportFeedback(
+        employeeBatches.length > 1
+          ? `Imported ${totalRows} rows across ${employeeBatches.length} employees. Use the switcher below to select an employee.`
+          : `Imported ${totalRows} feedback rows for ${employeeBatches[0].employeeName}.`
+      );
+      setShowImportPanel(false);
+    } else if (parsed.length > 0) {
+      setUploadedBatches([]);
+      setActiveBatchKey(null);
       onImportEntries(parsed, 'Raw text / CSV paste');
       setPasteText('');
       setImportFeedback(
@@ -119,21 +162,42 @@ export function InputPrivacyStep({
     }
   };
 
-  const handleDownloadTemplate = () => {
-    const template = [
-      'rater_group,rating,comment',
-      'Self,4,"Led Q3 deployment and mentored two junior engineers on API design."',
-      'Manager,3,"Strong technical execution; needs clearer sprint delegation and proactive risk updates."',
-      'Peer,4,"Collaborative on cross-team architecture reviews and dependable during release weeks."',
-      'Direct Report,3,"Sir is very supportive during debugging, though PR approvals often happen late on Fridays."',
-    ].join('\n');
-    const blob = new Blob([template], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = '360_feedback_template.csv';
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleDownloadTemplate = async () => {
+    try {
+      const res = await fetch('/api/download-sample-csv', {
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (!res.ok) throw new Error('Download failed');
+      const text = await res.text();
+      if (!text.startsWith('employee_name,')) throw new Error('Invalid CSV response');
+      const blob = new Blob([text], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'sample_360_multi_employee_test.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      const fallback = [
+        'rater_group,rating,comment',
+        'Self,4,"Led Q3 deployment and mentored two junior engineers on API design."',
+        'Manager,3,"Strong technical execution; needs clearer sprint delegation and proactive risk updates."',
+        'Peer,4,"Collaborative on cross-team architecture reviews and dependable during release weeks."',
+        'Direct Report,3,"Sir is very supportive during debugging, though PR approvals often happen late on Fridays."',
+      ].join('\n');
+      const blob = new Blob([fallback], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = '360_feedback_template.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
   };
 
   const activeRedactionCategories = (
@@ -243,7 +307,7 @@ export function InputPrivacyStep({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  <span>Sample CSV</span>
+                  <span>5-Employee Test CSV</span>
                 </button>
                 <button
                   type="button"
@@ -304,6 +368,49 @@ export function InputPrivacyStep({
             >
               Dismiss
             </button>
+          </div>
+        )}
+
+        {uploadedBatches.length > 1 && (
+          <div className="mt-4 pt-4 border-t border-slate-200">
+            <div className="flex items-center justify-between gap-2 mb-2.5">
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                Uploaded CSV Employee Roster ({uploadedBatches.length} Employees)
+              </span>
+              <span className="text-xs text-slate-500">
+                Select an employee to run Privacy Shield &amp; AI Synthesis individually
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {uploadedBatches.map((batch) => {
+                const isSelected = activeBatchKey === batch.key;
+                return (
+                  <button
+                    key={batch.key}
+                    type="button"
+                    onClick={() => applyBatch(batch, 'Uploaded CSV')}
+                    className={`text-left px-3.5 py-2.5 rounded-lg border transition-colors ${
+                      isSelected
+                        ? 'border-[#0D9488] bg-[#0D9488]/5'
+                        : 'border-slate-200 bg-[#F8FAFC] hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-[#0F2540] truncate">
+                        {batch.employeeName}
+                      </span>
+                      <span className="text-[11px] font-mono text-slate-500 shrink-0">
+                        {batch.entries.length} raters
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 truncate mt-0.5">
+                      {batch.roleTitle || 'Role not specified'}
+                      {batch.department ? ` · ${batch.department}` : ''}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
       </section>

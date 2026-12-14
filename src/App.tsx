@@ -143,7 +143,17 @@ export default function App() {
     appendLog('Input', 'HRBP Session', 'Deleted Rater Row', 'Removed a feedback entry from intake.');
   };
 
-  const handleImportEntries = (imported: FeedbackEntry[], sourceLabel: string) => {
+  const handleImportEntries = (
+    imported: FeedbackEntry[],
+    sourceLabel: string,
+    contextPatch?: Partial<EmployeeContext>
+  ) => {
+    if (contextPatch) {
+      setContext((prev) => ({
+        ...prev,
+        ...contextPatch,
+      }));
+    }
     setEntries(imported);
     setActiveSampleId(null);
     setAnalysis(null);

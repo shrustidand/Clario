@@ -68,15 +68,27 @@ function parseCsvRows(input: string): string[][] {
   return rows;
 }
 
+export interface ImportedEmployeeBatch {
+  key: string;
+  employeeName: string;
+  employeeId: string;
+  roleTitle: string;
+  department: string;
+  companyContext: string;
+  reviewCycle: string;
+  entries: FeedbackEntry[];
+}
+
 export interface ParseImportResult {
   entries: FeedbackEntry[];
   warnings: string[];
+  employeeBatches: ImportedEmployeeBatch[];
 }
 
 export function parseFeedbackImport(rawText: string): ParseImportResult {
   const trimmed = rawText.trim();
   if (!trimmed) {
-    return { entries: [], warnings: ['No input provided.'] };
+    return { entries: [], warnings: ['No input provided.'], employeeBatches: [] };
   }
 
   const warnings: string[] = [];
@@ -88,34 +100,65 @@ export function parseFeedbackImport(rawText: string): ParseImportResult {
   let ratingCol = 1;
   let commentCol = 2;
   let nameCol = -1;
+  let empNameCol = -1;
+  let empIdCol = -1;
+  let roleCol = -1;
+  let deptCol = -1;
+  let companyCol = -1;
+  let cycleCol = -1;
 
   if (rows.length > 0) {
     const headerLower = rows[0].map((c) => c.toLowerCase().replace(/[^a-z0-9_]/g, ''));
     const hasHeader = headerLower.some((h) =>
-      ['rater_group', 'ratergroup', 'group', 'comment', 'feedback', 'rating'].includes(h)
+      ['rater_group', 'ratergroup', 'group', 'comment', 'feedback', 'rating', 'employee_name', 'employeename'].includes(h)
     );
 
     if (hasHeader) {
       startIdx = 1;
       const gIdx = headerLower.findIndex((h) =>
-        ['rater_group', 'ratergroup', 'group', 'relationship', 'role'].includes(h)
+        ['rater_group', 'ratergroup', 'group', 'relationship'].includes(h)
       );
       const rIdx = headerLower.findIndex((h) => ['rating', 'score', 'stars'].includes(h));
       const cIdx = headerLower.findIndex((h) =>
         ['comment', 'feedback', 'text', 'response', 'notes'].includes(h)
       );
       const nIdx = headerLower.findIndex((h) =>
-        ['rater_name', 'ratername', 'name', 'rater'].includes(h)
+        ['rater_name', 'ratername', 'rater'].includes(h)
+      );
+      const enIdx = headerLower.findIndex((h) =>
+        ['employee_name', 'employeename', 'employee', 'subject_name'].includes(h)
+      );
+      const eidIdx = headerLower.findIndex((h) =>
+        ['employee_id', 'employeeid', 'emp_id', 'empid'].includes(h)
+      );
+      const rtIdx = headerLower.findIndex((h) =>
+        ['role_title', 'roletitle', 'title', 'designation'].includes(h)
+      );
+      const dpIdx = headerLower.findIndex((h) =>
+        ['department', 'dept', 'function'].includes(h)
+      );
+      const ccIdx = headerLower.findIndex((h) =>
+        ['company_context', 'companycontext', 'company', 'enterprise_context'].includes(h)
+      );
+      const cyIdx = headerLower.findIndex((h) =>
+        ['review_cycle', 'reviewcycle', 'cycle'].includes(h)
       );
 
       if (gIdx !== -1) groupCol = gIdx;
       if (rIdx !== -1) ratingCol = rIdx;
       if (cIdx !== -1) commentCol = cIdx;
       if (nIdx !== -1) nameCol = nIdx;
+      empNameCol = enIdx;
+      empIdCol = eidIdx;
+      roleCol = rtIdx;
+      deptCol = dpIdx;
+      companyCol = ccIdx;
+      cycleCol = cyIdx;
     }
   }
 
   const entries: FeedbackEntry[] = [];
+  const batchMap = new Map<string, ImportedEmployeeBatch>();
   const now = Date.now();
 
   for (let i = startIdx; i < rows.length; i += 1) {
@@ -177,15 +220,42 @@ export function parseFeedbackImport(rawText: string): ParseImportResult {
         ? Math.round(parsedNum)
         : null;
 
-    entries.push({
+    const entry: FeedbackEntry = {
       id: `imp-${now}-${i}`,
       raterName: nameCol !== -1 ? cols[nameCol] ?? '' : '',
       raterId: '',
       raterGroup: normalizeRaterGroup(rawGroup),
       rating,
       comment: comment.trim(),
-    });
+    };
+    entries.push(entry);
+
+    if (empNameCol !== -1 || empIdCol !== -1) {
+      const eName = (empNameCol !== -1 ? cols[empNameCol] : '') || '';
+      const eId = (empIdCol !== -1 ? cols[empIdCol] : '') || '';
+      const key = `${eId.trim().toLowerCase()}|${eName.trim().toLowerCase()}` || 'employee-1';
+      let batch = batchMap.get(key);
+      if (!batch) {
+        batch = {
+          key,
+          employeeName: eName.trim() || eId.trim() || `Employee ${batchMap.size + 1}`,
+          employeeId: eId.trim(),
+          roleTitle: (roleCol !== -1 ? cols[roleCol]?.trim() : '') || '',
+          department: (deptCol !== -1 ? cols[deptCol]?.trim() : '') || '',
+          companyContext: (companyCol !== -1 ? cols[companyCol]?.trim() : '') || '',
+          reviewCycle: (cycleCol !== -1 ? cols[cycleCol]?.trim() : '') || 'H2 FY26 Developmental 360',
+          entries: [],
+        };
+        batchMap.set(key, batch);
+      }
+      batch.entries.push(entry);
+    }
   }
 
-  return { entries, warnings };
+  const employeeBatches = Array.from(batchMap.values());
+  return {
+    entries: employeeBatches.length > 0 ? employeeBatches[0].entries : entries,
+    warnings,
+    employeeBatches,
+  };
 }
