@@ -1,0 +1,6 @@
+{
+  "name": "Performance Feedback Synthesizer",
+  "description": "Explainable 360-degree performance feedback synthesizer, privacy shield, bias audit, and 30-60-90 day development plan builder for HRBPs and managers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
