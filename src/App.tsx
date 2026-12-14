@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { IdpCoachingStep } from './components/IdpCoachingStep.tsx';
 import { InputPrivacyStep } from './components/InputPrivacyStep.tsx';
 import { PrintableBrief } from './components/PrintableBrief.tsx';
+import { downloadVerifiedBinary, ProjectDocsModal } from './components/ProjectDocsModal.tsx';
 import { SignOffAuditStep } from './components/SignOffAuditStep.tsx';
 import { SynthesisBiasStep } from './components/SynthesisBiasStep.tsx';
 import { TopBar } from './components/TopBar.tsx';
@@ -59,6 +60,8 @@ export default function App() {
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
   const [biasDecisions, setBiasDecisions] = useState<Record<string, BiasDecision>>({});
   const [signOff, setSignOff] = useState<HrbpSignOff>(EMPTY_SIGN_OFF);
+  const [docsModalOpen, setDocsModalOpen] = useState(false);
+  const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
 
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>(() => [
     makeAuditEntry(
@@ -177,10 +180,14 @@ export default function App() {
       }. Sending ${validEntries.length} anonymized entries to Gemini.`
     );
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 90000);
+
     try {
       const response = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           employeeToken: privacyResult.employeeToken,
           roleTitle: privacyResult.roleTitle,
@@ -229,11 +236,16 @@ export default function App() {
         );
       }
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Unexpected error while analyzing feedback.';
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
+      const message = isAbort
+        ? 'Analysis timed out after 60 seconds due to high Gemini demand. Please click Run AI Synthesis again.'
+        : err instanceof Error
+          ? err.message
+          : 'Unexpected error while analyzing feedback.';
       setAnalysisError(message);
       appendLog('Synthesis', 'System', 'Synthesis Failed', message);
     } finally {
+      window.clearTimeout(timeoutId);
       setIsAnalyzing(false);
     }
   };
@@ -542,11 +554,54 @@ export default function App() {
           <span>
             Performance Feedback Synthesizer by Prapti and Shrusti · Explainable 360° Developmental Coaching Workspace
           </span>
-          <span>
-            DPDP Act (2023) Privacy-First · Strictly Developmental · Human HRBP Approval Required
-          </span>
+          <div className="flex flex-wrap items-center gap-4">
+            {downloadStatus && (
+              <span className="text-[#0F766E] font-medium">{downloadStatus}</span>
+            )}
+            <button
+              type="button"
+              onClick={async () => {
+                setDownloadStatus('Downloading PPT...');
+                const res = await downloadVerifiedBinary(
+                  '/api/download-deck',
+                  'Performance_Feedback_Synthesizer_Pitch_Deck.pptx',
+                  'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+                );
+                setDownloadStatus(res.ok ? 'PPT downloaded' : res.error || 'Download failed');
+                setTimeout(() => setDownloadStatus(null), 4000);
+              }}
+              className="font-medium text-[#0D9488] hover:text-[#0F766E] hover:underline whitespace-nowrap"
+            >
+              Download Project PPT (.pptx)
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                setDownloadStatus('Downloading Report...');
+                const res = await downloadVerifiedBinary(
+                  '/api/download-report',
+                  'Performance_Feedback_Synthesizer_Project_Report.docx',
+                  'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+                );
+                setDownloadStatus(res.ok ? 'Report downloaded' : res.error || 'Download failed');
+                setTimeout(() => setDownloadStatus(null), 4000);
+              }}
+              className="font-medium text-[#0F2540] hover:text-[#0D9488] hover:underline whitespace-nowrap"
+            >
+              Download Project Report (.docx)
+            </button>
+            <button
+              type="button"
+              onClick={() => setDocsModalOpen(true)}
+              className="font-medium text-slate-600 hover:text-[#0F2540] hover:underline whitespace-nowrap"
+            >
+              View / Copy Report
+            </button>
+          </div>
         </div>
       </footer>
+
+      <ProjectDocsModal open={docsModalOpen} onClose={() => setDocsModalOpen(false)} />
 
       {/* Dedicated Print-Only Executive Brief (only rendered when signed off) */}
       {analysis && signOff.approved && (

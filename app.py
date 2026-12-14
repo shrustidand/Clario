@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -571,7 +572,7 @@ def get_gemini_model() -> str:
             return str(st.secrets["GEMINI_MODEL"]).strip()
     except Exception:
         pass
-    return os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    return os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 
 
 def call_gemini_analysis(privacy_result: dict[str, Any]) -> dict[str, Any]:
@@ -682,27 +683,93 @@ def call_gemini_analysis(privacy_result: dict[str, Any]) -> dict[str, Any]:
   }}
 }}
 
+Keep every description concise (1-2 crisp sentences max), verbatim quotes under 25 words, and include 2 concrete actions per IDP horizon (days30, days60, days90) so the JSON stays compact and strictly valid.
+
 ANONYMIZED INPUT PAYLOAD:
 {json.dumps(payload, indent=2)}"""
 
-    response = client.models.generate_content(
-        model=get_gemini_model(),
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            response_mime_type="application/json",
-        ),
-    )
+    primary_model = get_gemini_model()
+    candidate_plan: list[tuple[str, int]] = [(primary_model, 4 if primary_model == "gemini-3.5-flash-lite" else 2)]
+    for fb, retries in (("gemini-3.5-flash-lite", 4), ("gemini-4-hydrogen", 1)):
+        if all(m != fb for m, _ in candidate_plan):
+            candidate_plan.append((fb, retries))
 
-    raw_text = (response.text or "").strip()
-    if not raw_text:
-        raise RuntimeError("Gemini returned an empty response. Please retry.")
+    last_err: Exception | None = None
+    parsed: dict[str, Any] | None = None
 
-    parsed = json.loads(raw_text)
+    for model_name, max_attempts in candidate_plan:
+        for attempt in range(max_attempts):
+            try:
+                cfg_kwargs: dict[str, Any] = {
+                    "system_instruction": SYSTEM_INSTRUCTION,
+                    "response_mime_type": "application/json",
+                }
+                if model_name == "gemini-4-hydrogen" and hasattr(types, "ThinkingConfig"):
+                    try:
+                        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
+                    except Exception:
+                        pass
+
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(**cfg_kwargs),
+                )
+                raw_text = (response.text or "").strip()
+                if not raw_text:
+                    raise RuntimeError(f"Empty response from {model_name}")
+
+                cleaned = re.sub(r"^```json\s*", "", raw_text, flags=re.IGNORECASE)
+                cleaned = re.sub(r"^```\s*", "", cleaned)
+                cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+                first_brace, last_brace = cleaned.find("{"), cleaned.rfind("}")
+                if first_brace != -1 and last_brace > first_brace:
+                    cleaned = cleaned[first_brace : last_brace + 1]
+                try:
+                    parsed = json.loads(cleaned)
+                except json.JSONDecodeError:
+                    cleaned_no_trailing = re.sub(r",\s*([}\]])", r"\1", cleaned)
+                    parsed = json.loads(cleaned_no_trailing)
+                break
+            except Exception as exc:
+                last_err = exc
+                msg = str(exc).upper()
+                transient = isinstance(exc, json.JSONDecodeError) or any(
+                    tok in msg
+                    for tok in ("503", "UNAVAILABLE", "HIGH DEMAND", "OVERLOADED", "429", "RESOURCE_EXHAUSTED", "500", "502", "504", "TIMEOUT")
+                )
+                if not transient:
+                    raise
+                if attempt < max_attempts - 1:
+                    time.sleep(1.5 * (attempt + 1))
+        if parsed is not None:
+            break
+
+    if parsed is None:
+        raise RuntimeError(
+            f"Gemini is temporarily overloaded (503) after retrying primary and fallback models. Please wait 15 seconds and retry. Details: {last_err}"
+        )
+
     parsed["generatedAt"] = datetime.now(timezone.utc).isoformat()
-    if "metrics" in parsed:
-        parsed["metrics"]["biasFlagsCount"] = len(parsed.get("biasAudit", []))
-        parsed["metrics"]["poshAlertCount"] = len(parsed.get("poshAlerts", []))
+    parsed.setdefault("executiveSummary", "")
+    parsed.setdefault("consensusStrengths", [])
+    parsed.setdefault("blindSpots", [])
+    parsed.setdefault("divergenceGaps", [])
+    parsed.setdefault("biasAudit", [])
+    parsed.setdefault("poshAlerts", [])
+    parsed.setdefault("idpPlan", {"focusGoal": "", "days30": [], "days60": [], "days90": []})
+    parsed.setdefault(
+        "coachingBrief",
+        {"openingScript": "", "coachingQuestions": [], "constructiveFramingTips": [], "thingsToAvoid": []},
+    )
+    metrics = parsed.setdefault("metrics", {})
+    metrics.setdefault("objectivityScore", 70)
+    metrics.setdefault("objectivityRationale", "")
+    metrics.setdefault("raterAlignmentIndex", 70)
+    metrics.setdefault("alignmentLabel", "Moderate Alignment")
+    metrics.setdefault("hedgedFeedbackCount", 0)
+    metrics["biasFlagsCount"] = len(parsed.get("biasAudit", []))
+    metrics["poshAlertCount"] = len(parsed.get("poshAlerts", []))
     return parsed
 
 

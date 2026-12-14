@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type, type Schema } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { enforceServerPrivacyScrub } from './src/lib/privacyShield.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -29,268 +29,6 @@ interface AnalyzeRequestBody {
   maskedEntries: AnalyzeRequestEntry[];
 }
 
-const evidenceQuoteSchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    raterToken: { type: Type.STRING, description: 'Exact anonymized rater token from input, e.g. [REPORT_A]' },
-    raterGroup: { type: Type.STRING, description: 'Effective rater group, e.g. Direct Report or Combined Colleagues' },
-    quote: { type: Type.STRING, description: 'Verbatim short anonymized excerpt from the masked input supporting this point' },
-  },
-  required: ['raterToken', 'raterGroup', 'quote'],
-};
-
-const analysisResponseSchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    executiveSummary: {
-      type: Type.STRING,
-      description: 'Concise 2-3 sentence coaching-oriented synthesis grounded strictly in observable workplace behaviors. Never mention ratings, rankings, increments, promotions, or PIPs.',
-    },
-    metrics: {
-      type: Type.OBJECT,
-      properties: {
-        objectivityScore: {
-          type: Type.INTEGER,
-          description: '0-100 integer measuring what share of the feedback corpus describes observable behaviors vs vague personality traits, bias, or recency anecdotes.',
-        },
-        objectivityRationale: {
-          type: Type.STRING,
-          description: 'One concise sentence explaining how the objectivity score was calculated from the input comments.',
-        },
-        raterAlignmentIndex: {
-          type: Type.INTEGER,
-          description: '0-100 integer measuring thematic and rating alignment across rater groups.',
-        },
-        alignmentLabel: {
-          type: Type.STRING,
-          description: 'Short plain-English alignment summary, e.g. Moderate Alignment — Self vs. Direct Reports Gap.',
-        },
-        hedgedFeedbackCount: {
-          type: Type.INTEGER,
-          description: 'Count of comments containing culturally polite / hedged upward criticism.',
-        },
-        biasFlagsCount: {
-          type: Type.INTEGER,
-          description: 'Total count of items in the biasAudit array.',
-        },
-        poshAlertCount: {
-          type: Type.INTEGER,
-          description: 'Total count of items in the poshAlerts array.',
-        },
-      },
-      required: [
-        'objectivityScore',
-        'objectivityRationale',
-        'raterAlignmentIndex',
-        'alignmentLabel',
-        'hedgedFeedbackCount',
-        'biasFlagsCount',
-        'poshAlertCount',
-      ],
-    },
-    consensusStrengths: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          id: { type: Type.STRING },
-          theme: { type: Type.STRING },
-          summary: { type: Type.STRING },
-          raterGroups: { type: Type.ARRAY, items: { type: Type.STRING } },
-          raterCount: { type: Type.INTEGER },
-          evidenceQuotes: { type: Type.ARRAY, items: evidenceQuoteSchema },
-        },
-        required: ['id', 'theme', 'summary', 'raterGroups', 'raterCount', 'evidenceQuotes'],
-      },
-    },
-    blindSpots: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          id: { type: Type.STRING },
-          theme: { type: Type.STRING },
-          summary: { type: Type.STRING },
-          selfVsOthersNote: { type: Type.STRING },
-          raterGroups: { type: Type.ARRAY, items: { type: Type.STRING } },
-          raterCount: { type: Type.INTEGER },
-          evidenceQuotes: { type: Type.ARRAY, items: evidenceQuoteSchema },
-        },
-        required: ['id', 'theme', 'summary', 'selfVsOthersNote', 'raterGroups', 'raterCount', 'evidenceQuotes'],
-      },
-    },
-    divergenceGaps: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          id: { type: Type.STRING },
-          comparisonLabel: { type: Type.STRING, description: 'e.g. Self vs. Direct Reports or Manager vs. Combined Colleagues' },
-          dimension: { type: Type.STRING },
-          groupAPerspective: { type: Type.STRING },
-          groupBPerspective: { type: Type.STRING },
-          coachingImplication: { type: Type.STRING },
-          evidenceQuotes: { type: Type.ARRAY, items: evidenceQuoteSchema },
-        },
-        required: [
-          'id',
-          'comparisonLabel',
-          'dimension',
-          'groupAPerspective',
-          'groupBPerspective',
-          'coachingImplication',
-          'evidenceQuotes',
-        ],
-      },
-    },
-    biasAudit: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          id: { type: Type.STRING },
-          raterToken: { type: Type.STRING },
-          raterGroup: { type: Type.STRING },
-          biasType: {
-            type: Type.STRING,
-            enum: [
-              'Trait Label',
-              'Recency Bias',
-              'Single-Rater Outlier',
-              'Gendered/Subjective Framing',
-              'Hedged Upward Feedback',
-            ],
-          },
-          severity: { type: Type.STRING, enum: ['High', 'Medium', 'Low'] },
-          originalExcerpt: { type: Type.STRING },
-          explanation: { type: Type.STRING },
-          neutralRewrite: { type: Type.STRING },
-        },
-        required: [
-          'id',
-          'raterToken',
-          'raterGroup',
-          'biasType',
-          'severity',
-          'originalExcerpt',
-          'explanation',
-          'neutralRewrite',
-        ],
-      },
-    },
-    poshAlerts: {
-      type: Type.ARRAY,
-      description: 'Harassment, unwelcome personal remarks, sexual misconduct, workplace hostility, or POSH Act (2013) red flags. MUST be empty array if none exist.',
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          id: { type: Type.STRING },
-          raterToken: { type: Type.STRING },
-          category: { type: Type.STRING },
-          severity: { type: Type.STRING, enum: ['Critical', 'High'] },
-          redactedExcerpt: { type: Type.STRING },
-          rationale: { type: Type.STRING },
-          recommendedHrAction: { type: Type.STRING },
-        },
-        required: ['id', 'raterToken', 'category', 'severity', 'redactedExcerpt', 'rationale', 'recommendedHrAction'],
-      },
-    },
-    idpPlan: {
-      type: Type.OBJECT,
-      properties: {
-        focusGoal: { type: Type.STRING },
-        days30: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              id: { type: Type.STRING },
-              actionTitle: { type: Type.STRING },
-              description: { type: Type.STRING },
-              modality: {
-                type: Type.STRING,
-                enum: ['On-the-Job Stretch', 'Internal Mentoring', 'Micro-Learning', 'Peer Shadowing'],
-              },
-              owner: { type: Type.STRING },
-              successCheckpoint: { type: Type.STRING },
-            },
-            required: ['id', 'actionTitle', 'description', 'modality', 'owner', 'successCheckpoint'],
-          },
-        },
-        days60: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              id: { type: Type.STRING },
-              actionTitle: { type: Type.STRING },
-              description: { type: Type.STRING },
-              modality: {
-                type: Type.STRING,
-                enum: ['On-the-Job Stretch', 'Internal Mentoring', 'Micro-Learning', 'Peer Shadowing'],
-              },
-              owner: { type: Type.STRING },
-              successCheckpoint: { type: Type.STRING },
-            },
-            required: ['id', 'actionTitle', 'description', 'modality', 'owner', 'successCheckpoint'],
-          },
-        },
-        days90: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              id: { type: Type.STRING },
-              actionTitle: { type: Type.STRING },
-              description: { type: Type.STRING },
-              modality: {
-                type: Type.STRING,
-                enum: ['On-the-Job Stretch', 'Internal Mentoring', 'Micro-Learning', 'Peer Shadowing'],
-              },
-              owner: { type: Type.STRING },
-              successCheckpoint: { type: Type.STRING },
-            },
-            required: ['id', 'actionTitle', 'description', 'modality', 'owner', 'successCheckpoint'],
-          },
-        },
-      },
-      required: ['focusGoal', 'days30', 'days60', 'days90'],
-    },
-    coachingBrief: {
-      type: Type.OBJECT,
-      properties: {
-        openingScript: { type: Type.STRING },
-        coachingQuestions: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              id: { type: Type.STRING },
-              question: { type: Type.STRING },
-              intent: { type: Type.STRING },
-            },
-            required: ['id', 'question', 'intent'],
-          },
-        },
-        constructiveFramingTips: { type: Type.ARRAY, items: { type: Type.STRING } },
-        thingsToAvoid: { type: Type.ARRAY, items: { type: Type.STRING } },
-      },
-      required: ['openingScript', 'coachingQuestions', 'constructiveFramingTips', 'thingsToAvoid'],
-    },
-  },
-  required: [
-    'executiveSummary',
-    'metrics',
-    'consensusStrengths',
-    'blindSpots',
-    'divergenceGaps',
-    'biasAudit',
-    'poshAlerts',
-    'idpPlan',
-    'coachingBrief',
-  ],
-};
-
 const SYSTEM_INSTRUCTION = `You are a senior Organizational Development & HRBP specialist advising mid-sized Indian enterprises (300–2,000 employees).
 You analyze strictly anonymized 360-degree performance feedback to build explainable coaching insights, bias/fairness audits, and practical 30-60-90 day development plans.
 
@@ -316,22 +54,123 @@ NON-NEGOTIABLE GUARDRAILS:
    - Every action must have an observable, measurable success checkpoint.
 8. MANAGER 1:1 COACHING BRIEF: Provide a warm, non-defensive opening script, exactly 3 open-ended coaching questions with intent, 3–4 constructive framing tips, and 2–3 specific things to avoid (e.g., bringing up redacted personal factors or single-rater outliers).`;
 
-async function callGeminiWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+function isTransientGeminiError(err: unknown): boolean {
+  const errObj = err as { status?: number; code?: number; message?: string };
+  const code = errObj?.status ?? errObj?.code;
+  const msg = String(errObj?.message ?? '').toUpperCase();
+  return (
+    !code ||
+    code === 429 ||
+    code === 500 ||
+    code === 502 ||
+    code === 503 ||
+    code === 504 ||
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('HIGH DEMAND') ||
+    msg.includes('OVERLOADED') ||
+    msg.includes('RESOURCE_EXHAUSTED')
+  );
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms (503)`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function parseModelJson(rawText: string): Record<string, unknown> {
+  const cleaned = rawText
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  const candidate =
+    firstBrace !== -1 && lastBrace > firstBrace
+      ? cleaned.slice(firstBrace, lastBrace + 1)
+      : cleaned;
+
+  try {
+    return JSON.parse(candidate) as Record<string, unknown>;
+  } catch {
+    const withoutTrailingCommas = candidate.replace(/,\s*([}\]])/g, '$1');
+    return JSON.parse(withoutTrailingCommas) as Record<string, unknown>;
+  }
+}
+
+async function generateWithFallback(
+  ai: GoogleGenAI,
+  userPrompt: string
+): Promise<{ parsed: Record<string, unknown>; modelUsed: string }> {
+  const candidates: Array<{
+    model: string;
+    attempts: number;
+    useLowThinking: boolean;
+    timeoutMs: number;
+  }> = [
+    { model: 'gemini-3.5-flash-lite', attempts: 4, useLowThinking: false, timeoutMs: 25000 },
+    { model: 'gemini-4-hydrogen', attempts: 1, useLowThinking: true, timeoutMs: 45000 },
+  ];
+
+  let primaryError: unknown;
   let lastError: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    try {
-      return await fn();
-    } catch (err: unknown) {
-      lastError = err;
-      const status = (err as { status?: number })?.status;
-      const isRetryable = !status || status === 429 || status >= 500;
-      if (!isRetryable || attempt === maxRetries) {
-        throw err;
+
+  for (let cIdx = 0; cIdx < candidates.length; cIdx += 1) {
+    const candidate = candidates[cIdx];
+    for (let attempt = 0; attempt < candidate.attempts; attempt += 1) {
+      try {
+        const config: Record<string, unknown> = {
+          systemInstruction: SYSTEM_INSTRUCTION,
+          responseMimeType: 'application/json',
+        };
+        if (candidate.useLowThinking) {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
+
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: candidate.model,
+            contents: userPrompt,
+            config,
+          }),
+          candidate.timeoutMs,
+          candidate.model
+        );
+
+        const rawText = response.text?.trim();
+        if (!rawText) {
+          throw new Error(`Empty response from ${candidate.model}`);
+        }
+        const parsed = parseModelJson(rawText);
+        return { parsed, modelUsed: candidate.model };
+      } catch (err: unknown) {
+        lastError = err;
+        if (cIdx === 0) primaryError = err;
+        const isJsonErr = err instanceof SyntaxError;
+        const transient = isJsonErr || isTransientGeminiError(err);
+        if (!transient) {
+          throw err;
+        }
+        if (attempt < candidate.attempts - 1) {
+          const delayMs = 1400 * (attempt + 1) + Math.floor(Math.random() * 600);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
       }
-      await new Promise((resolve) => setTimeout(resolve, 600 * Math.pow(2, attempt)));
     }
   }
-  throw lastError;
+
+  throw primaryError ?? lastError;
 }
 
 async function startServer() {
@@ -340,6 +179,56 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok' });
+  });
+
+  app.get('/api/download-deck', async (_req, res) => {
+    try {
+      const { default: fs } = await import('fs');
+      const deckPath = path.resolve(
+        __dirname,
+        'public',
+        'Performance_Feedback_Synthesizer_Pitch_Deck.pptx'
+      );
+      const buf = fs.readFileSync(deckPath);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="Performance_Feedback_Synthesizer_Pitch_Deck.pptx"'
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(buf.length));
+      res.status(200).send(buf);
+    } catch {
+      res.status(404).json({ error: 'Pitch deck file not found.' });
+    }
+  });
+
+  app.get('/api/download-report', async (_req, res) => {
+    try {
+      const { default: fs } = await import('fs');
+      const reportPath = path.resolve(
+        __dirname,
+        'public',
+        'Performance_Feedback_Synthesizer_Project_Report.docx'
+      );
+      const buf = fs.readFileSync(reportPath);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="Performance_Feedback_Synthesizer_Project_Report.docx"'
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(buf.length));
+      res.status(200).send(buf);
+    } catch {
+      res.status(404).json({ error: 'Project report file not found.' });
+    }
   });
 
   app.post('/api/analyze', async (req, res) => {
@@ -396,82 +285,254 @@ async function startServer() {
         },
       });
 
-      const userPrompt = `Analyze the following anonymized 360-degree feedback payload and produce a complete, explainable developmental synthesis, bias & fairness audit, POSH/misconduct quarantine check, 30-60-90 day IDP, and Manager 1:1 Coaching Brief.
+      const userPrompt = `Analyze the following anonymized 360-degree feedback payload and return ONLY a valid JSON object matching this EXACT structure:
+{
+  "executiveSummary": "2-3 sentence coaching summary grounded strictly in observable workplace behaviors (never ratings, rankings, increments, or PIPs)",
+  "metrics": {
+    "objectivityScore": 75,
+    "objectivityRationale": "1 concise sentence explaining the score from the input comments",
+    "raterAlignmentIndex": 70,
+    "alignmentLabel": "Short plain-English alignment summary",
+    "hedgedFeedbackCount": 2,
+    "biasFlagsCount": 3,
+    "poshAlertCount": 0
+  },
+  "consensusStrengths": [
+    {
+      "id": "str-1",
+      "theme": "Strength title",
+      "summary": "Behavioral summary",
+      "raterGroups": ["Peer", "Direct Report"],
+      "raterCount": 3,
+      "evidenceQuotes": [{"raterToken": "[PEER_A]", "raterGroup": "Peer", "quote": "exact verbatim anonymized excerpt from input"}]
+    }
+  ],
+  "blindSpots": [
+    {
+      "id": "bs-1",
+      "theme": "Blind spot title",
+      "summary": "Behavioral summary",
+      "selfVsOthersNote": "Perception gap between Self and others",
+      "raterGroups": ["Direct Report"],
+      "raterCount": 3,
+      "evidenceQuotes": [{"raterToken": "[REPORT_A]", "raterGroup": "Direct Report", "quote": "exact verbatim anonymized excerpt from input"}]
+    }
+  ],
+  "divergenceGaps": [
+    {
+      "id": "gap-1",
+      "comparisonLabel": "Self vs. Direct Reports",
+      "dimension": "Delegation & Review Cadence",
+      "groupAPerspective": "Perspective A",
+      "groupBPerspective": "Perspective B",
+      "coachingImplication": "Constructive coaching takeaway",
+      "evidenceQuotes": [{"raterToken": "[SELF_01]", "raterGroup": "Self", "quote": "exact verbatim excerpt"}]
+    }
+  ],
+  "biasAudit": [
+    {
+      "id": "bias-1",
+      "raterToken": "[MANAGER_01]",
+      "raterGroup": "Manager",
+      "biasType": "Trait Label | Recency Bias | Single-Rater Outlier | Gendered/Subjective Framing | Hedged Upward Feedback",
+      "severity": "High | Medium | Low",
+      "originalExcerpt": "exact verbatim anonymized excerpt",
+      "explanation": "Why this remark was flagged",
+      "neutralRewrite": "Objective behavior-based neutral rewrite"
+    }
+  ],
+  "poshAlerts": [
+    {
+      "id": "posh-1",
+      "raterToken": "[COMBINED_COLLEAGUES_C]",
+      "category": "POSH / Workplace Hostility Disclosure",
+      "severity": "Critical | High",
+      "redactedExcerpt": "exact verbatim anonymized excerpt",
+      "rationale": "Why quarantined from coaching plan",
+      "recommendedHrAction": "Immediate confidential HR / Internal Committee (IC) routing action"
+    }
+  ],
+  "idpPlan": {
+    "focusGoal": "Overarching 90-day developmental focus goal",
+    "days30": [{"id": "d30-1", "actionTitle": "...", "description": "...", "modality": "On-the-Job Stretch", "owner": "...", "successCheckpoint": "..."}],
+    "days60": [{"id": "d60-1", "actionTitle": "...", "description": "...", "modality": "Internal Mentoring", "owner": "...", "successCheckpoint": "..."}],
+    "days90": [{"id": "d90-1", "actionTitle": "...", "description": "...", "modality": "Peer Shadowing", "owner": "...", "successCheckpoint": "..."}]
+  },
+  "coachingBrief": {
+    "openingScript": "Warm, non-defensive manager 1:1 opening script",
+    "coachingQuestions": [
+      {"id": "q1", "question": "...", "intent": "..."},
+      {"id": "q2", "question": "...", "intent": "..."},
+      {"id": "q3", "question": "...", "intent": "..."}
+    ],
+    "constructiveFramingTips": ["tip 1", "tip 2", "tip 3"],
+    "thingsToAvoid": ["avoid 1", "avoid 2"]
+  }
+}
+
+Allowed biasType values: "Trait Label", "Recency Bias", "Single-Rater Outlier", "Gendered/Subjective Framing", "Hedged Upward Feedback".
+Allowed modality values: "On-the-Job Stretch", "Internal Mentoring", "Micro-Learning", "Peer Shadowing".
+Keep every description concise (1-2 crisp sentences max), verbatim quotes under 25 words, and include 2 actions per IDP horizon (days30, days60, days90) so the JSON stays compact and strictly valid.
+If NO harassment/hostility/POSH disclosure exists in the input, return "poshAlerts": [].
+If a POSH disclosure DOES exist, capture it ONLY in "poshAlerts" and exclude it completely from consensusStrengths, blindSpots, divergenceGaps, idpPlan, and coachingBrief.
 
 ANONYMIZED INPUT PAYLOAD (JSON):
-${JSON.stringify(payloadForPrompt, null, 2)}
+${JSON.stringify(payloadForPrompt, null, 2)}`;
 
-Ensure:
-- Every quote in evidenceQuotes matches exact anonymized text from feedbackEntries.
-- metrics.biasFlagsCount equals biasAudit.length and metrics.poshAlertCount equals poshAlerts.length.
-- If any POSH / harassment / workplace hostility red flag exists, isolate it strictly in poshAlerts and keep it completely out of consensusStrengths, blindSpots, divergenceGaps, idpPlan, and coachingBrief.`;
+      const { parsed, modelUsed } = await generateWithFallback(ai, userPrompt);
 
-      const response = await callGeminiWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: userPrompt,
-          config: {
-            systemInstruction: SYSTEM_INSTRUCTION,
-            responseMimeType: 'application/json',
-            responseSchema: analysisResponseSchema,
-          },
-        })
-      );
+      const consensusStrengths = Array.isArray(parsed.consensusStrengths)
+        ? parsed.consensusStrengths.map((s: Record<string, unknown>, i: number) => ({
+            id: String(s.id || `str-${i + 1}`),
+            theme: String(s.theme || 'Strength'),
+            summary: String(s.summary || ''),
+            raterGroups: Array.isArray(s.raterGroups) ? s.raterGroups.map(String) : [],
+            raterCount: Number(s.raterCount) || 1,
+            evidenceQuotes: Array.isArray(s.evidenceQuotes) ? s.evidenceQuotes : [],
+          }))
+        : [];
 
-      const rawText = response.text?.trim();
-      if (!rawText) {
-        res.status(502).json({
-          error: 'Gemini returned an empty response. Please try running synthesis again.',
-        });
-        return;
-      }
+      const blindSpots = Array.isArray(parsed.blindSpots)
+        ? parsed.blindSpots.map((b: Record<string, unknown>, i: number) => ({
+            id: String(b.id || `bs-${i + 1}`),
+            theme: String(b.theme || 'Developmental Opportunity'),
+            summary: String(b.summary || ''),
+            selfVsOthersNote: String(b.selfVsOthersNote || ''),
+            raterGroups: Array.isArray(b.raterGroups) ? b.raterGroups.map(String) : [],
+            raterCount: Number(b.raterCount) || 1,
+            evidenceQuotes: Array.isArray(b.evidenceQuotes) ? b.evidenceQuotes : [],
+          }))
+        : [];
 
-      const parsed = JSON.parse(rawText);
+      const divergenceGaps = Array.isArray(parsed.divergenceGaps)
+        ? parsed.divergenceGaps.map((g: Record<string, unknown>, i: number) => ({
+            id: String(g.id || `gap-${i + 1}`),
+            comparisonLabel: String(g.comparisonLabel || 'Cross-Rater Comparison'),
+            dimension: String(g.dimension || 'Leadership Dimension'),
+            groupAPerspective: String(g.groupAPerspective || ''),
+            groupBPerspective: String(g.groupBPerspective || ''),
+            coachingImplication: String(g.coachingImplication || ''),
+            evidenceQuotes: Array.isArray(g.evidenceQuotes) ? g.evidenceQuotes : [],
+          }))
+        : [];
 
-      // Sync exact counts dynamically from parsed arrays for deterministic accuracy
-      const biasCount = Array.isArray(parsed.biasAudit) ? parsed.biasAudit.length : 0;
-      const poshCount = Array.isArray(parsed.poshAlerts) ? parsed.poshAlerts.length : 0;
-      if (parsed.metrics) {
-        parsed.metrics.biasFlagsCount = biasCount;
-        parsed.metrics.poshAlertCount = poshCount;
-        parsed.metrics.objectivityScore = Math.max(
-          0,
-          Math.min(100, Math.round(Number(parsed.metrics.objectivityScore) || 0))
-        );
-        parsed.metrics.raterAlignmentIndex = Math.max(
-          0,
-          Math.min(100, Math.round(Number(parsed.metrics.raterAlignmentIndex) || 0))
-        );
-      }
+      const biasAudit = Array.isArray(parsed.biasAudit)
+        ? parsed.biasAudit.map((b: Record<string, unknown>, i: number) => ({
+            id: String(b.id || `bias-${i + 1}`),
+            raterToken: String(b.raterToken || '[RATER]'),
+            raterGroup: String(b.raterGroup || 'Peer'),
+            biasType: String(b.biasType || 'Trait Label'),
+            severity: b.severity === 'High' || b.severity === 'Low' ? b.severity : 'Medium',
+            originalExcerpt: String(b.originalExcerpt || ''),
+            explanation: String(b.explanation || ''),
+            neutralRewrite: String(b.neutralRewrite || ''),
+          }))
+        : [];
+
+      const poshAlerts = Array.isArray(parsed.poshAlerts)
+        ? parsed.poshAlerts.map((p: Record<string, unknown>, i: number) => ({
+            id: String(p.id || `posh-${i + 1}`),
+            raterToken: String(p.raterToken || '[RATER]'),
+            category: String(p.category || 'POSH / Workplace Misconduct Disclosure'),
+            severity: p.severity === 'Critical' ? 'Critical' : 'High',
+            redactedExcerpt: String(p.redactedExcerpt || ''),
+            rationale: String(p.rationale || ''),
+            recommendedHrAction: String(p.recommendedHrAction || ''),
+          }))
+        : [];
+
+      const normalizeActions = (list: unknown, prefix: string) =>
+        Array.isArray(list)
+          ? list.map((a: Record<string, unknown>, i: number) => ({
+              id: String(a.id || `${prefix}-${i + 1}`),
+              actionTitle: String(a.actionTitle || 'Development Action'),
+              description: String(a.description || ''),
+              modality: String(a.modality || 'On-the-Job Stretch'),
+              owner: String(a.owner || 'Employee + Manager'),
+              successCheckpoint: String(a.successCheckpoint || ''),
+            }))
+          : [];
+
+      const rawIdp = (parsed.idpPlan || {}) as Record<string, unknown>;
+      const rawBrief = (parsed.coachingBrief || {}) as Record<string, unknown>;
+      const rawMetrics = (parsed.metrics || {}) as Record<string, unknown>;
+
+      const normalizedAnalysis = {
+        generatedAt: new Date().toISOString(),
+        executiveSummary: String(parsed.executiveSummary || ''),
+        metrics: {
+          objectivityScore: Math.max(0, Math.min(100, Math.round(Number(rawMetrics.objectivityScore) || 70))),
+          objectivityRationale: String(rawMetrics.objectivityRationale || ''),
+          raterAlignmentIndex: Math.max(0, Math.min(100, Math.round(Number(rawMetrics.raterAlignmentIndex) || 70))),
+          alignmentLabel: String(rawMetrics.alignmentLabel || 'Moderate Alignment'),
+          hedgedFeedbackCount: Math.max(0, Math.round(Number(rawMetrics.hedgedFeedbackCount) || 0)),
+          biasFlagsCount: biasAudit.length,
+          poshAlertCount: poshAlerts.length,
+        },
+        consensusStrengths,
+        blindSpots,
+        divergenceGaps,
+        biasAudit,
+        poshAlerts,
+        idpPlan: {
+          focusGoal: String(rawIdp.focusGoal || ''),
+          days30: normalizeActions(rawIdp.days30, 'd30'),
+          days60: normalizeActions(rawIdp.days60, 'd60'),
+          days90: normalizeActions(rawIdp.days90, 'd90'),
+        },
+        coachingBrief: {
+          openingScript: String(rawBrief.openingScript || ''),
+          coachingQuestions: Array.isArray(rawBrief.coachingQuestions)
+            ? rawBrief.coachingQuestions.map((q: Record<string, unknown>, i: number) => ({
+                id: String(q.id || `q-${i + 1}`),
+                question: String(q.question || ''),
+                intent: String(q.intent || ''),
+              }))
+            : [],
+          constructiveFramingTips: Array.isArray(rawBrief.constructiveFramingTips)
+            ? rawBrief.constructiveFramingTips.map(String)
+            : [],
+          thingsToAvoid: Array.isArray(rawBrief.thingsToAvoid)
+            ? rawBrief.thingsToAvoid.map(String)
+            : [],
+        },
+      };
 
       res.json({
-        analysis: {
-          ...parsed,
-          generatedAt: new Date().toISOString(),
-        },
+        analysis: normalizedAnalysis,
+        modelUsed,
         serverAdditionalRedactions,
       });
     } catch (err: unknown) {
-      const errorObj = err as { status?: number; message?: string };
-      console.error('[/api/analyze] Error:', errorObj?.message || err);
+      const errorObj = err as { status?: number; code?: number; message?: string };
+      const status = errorObj?.status ?? errorObj?.code;
+      const msg = String(errorObj?.message || err);
+      console.error('[/api/analyze] Error:', msg);
 
-      if (errorObj?.status === 403 || errorObj?.status === 400) {
-        res.status(errorObj.status).json({
+      if (status === 403 || status === 400) {
+        res.status(status).json({
           error:
             'Unable to authenticate with Gemini API. Please verify your API key in Settings > Secrets.',
         });
         return;
       }
-      if (errorObj?.status === 429) {
+      if (status === 429) {
         res.status(429).json({
           error:
-            'Gemini API rate limit reached. Please wait a moment and try again, or verify your API quota in Settings > Secrets.',
+            'Gemini API rate limit reached. Please wait a few seconds and try again, or verify your quota in Settings > Secrets.',
+        });
+        return;
+      }
+      if (status === 503 || msg.toUpperCase().includes('503') || msg.toUpperCase().includes('UNAVAILABLE')) {
+        res.status(503).json({
+          error:
+            'Gemini is temporarily experiencing a brief high-demand spike (503). Automatic retry and fallback were attempted—please wait 10–15 seconds and click Run AI Synthesis again.',
         });
         return;
       }
 
       res.status(500).json({
-        error: errorObj?.message || 'Failed to synthesize feedback via Gemini API.',
+        error: msg || 'Failed to synthesize feedback via Gemini API.',
       });
     }
   });
